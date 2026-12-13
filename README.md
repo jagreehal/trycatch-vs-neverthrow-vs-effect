@@ -1,6 +1,6 @@
 # Four error-handling styles in TypeScript
 
-A payment charge can fail in more than one way. The database can drop mid-transaction. The provider can time out. A caller can send `{amount: "banana"}`. This repo implements the same payment workflow four ways so you can compare how each style puts those failures on the page.
+A payment charge can fail in more than one way. The database can drop mid-transaction. The provider can time out. A caller can send `{amount: "banana"}`. This repo implements the same payment workflow four ways so you can compare how each style puts those failures on the page. Read it as a site, with diagrams you can step through, at [jagreehal.github.io/trycatch-vs-neverthrow-vs-effect](https://jagreehal.github.io/trycatch-vs-neverthrow-vs-effect/).
 
 ## Why put errors in the return type
 
@@ -170,14 +170,14 @@ All four implementations live in this repo. A shared test suite runs them.
 | **Awaitly**    | `ok: false` on the value | `Result<T, E>`            | 1.31 KB gzipped for `awaitly/result`. Full `awaitly` (run, workflows) is 18.1 KB gzipped. |
 
 
-try/catch is fastest to type. neverthrow and Awaitly both put `ok`/`err` Results in the signature; neverthrow chains methods, Awaitly stays on async/await. Effect describes a program and runs it later, with layers, fibers, and schedules in the same model.
+try/catch is fastest to type. neverthrow and Awaitly both put `ok`/`err` Results in the signature; neverthrow chains methods, Awaitly stays on async/await. Effect has you draw a blueprint of the program, then a runtime builds and runs it, with layers, fibers, and schedules in the same model.
 
 ## Four styles
 
 
 ### try/catch
 
-Write the success path. If something throws, the runtime walks the stack until a `catch` runs.
+try/catch is a safety net. You write the success path as if nothing fails. When something throws, it falls down the stack until a `catch` stops it. The net stops anything, so it can't tell you what fell: inside `catch`, the error is `unknown`.
 
 ```typescript
 async function makePayment(data: unknown): Promise<{ paymentId: string }> {
@@ -238,7 +238,7 @@ flowchart TD
 
 ### neverthrow
 
-Return `ok(value)` or `err(error)`. The compiler tracks the error type. The `ok`/`err` Result shape matches Awaitly.
+neverthrow runs your code on two tracks. Each step returns `ok(value)` or `err(error)`. An `Ok` moves on to the next step; the first `Err` switches to the error track and skips the rest. The compiler tracks the error type. The `ok`/`err` Result shape matches Awaitly.
 
 ```typescript
 import { Result, ok, err } from 'neverthrow';
@@ -305,7 +305,7 @@ flowchart LR
 
 ### Effect
 
-You describe a computation. A runtime executes it. Timeouts, retries, logging, and dependency injection are values you attach to that description.
+An Effect is a blueprint. `Effect.gen` draws the plan: the services it needs, the errors it can raise, how long each step may take. Nothing runs while you draw. You hand the blueprint to the runtime, and the runtime builds and runs it.
 
 ```typescript
 import { Effect } from 'effect';
@@ -322,9 +322,9 @@ const makePayment = (data: unknown) =>
   );
 ```
 
-`validatePayment`, `chargeCustomer`, and `saveToDatabase` return `Effect` values. Nothing runs until you hand the program to the runtime.
+`validatePayment`, `chargeCustomer`, and `saveToDatabase` return blueprints too, and `yield*` joins them into one larger plan.
 
-A retry policy is data:
+Because the blueprint is a value, you can add to it before it runs. A retry policy is one more line on the plan:
 
 ```typescript
 const retryPolicy = Schedule.exponential(200).pipe(
@@ -338,7 +338,7 @@ const program = callProvider.pipe(
 );
 ```
 
-Tests swap `Layer` implementations. The program stays the same.
+A `Layer` supplies the parts the blueprint asks for. Production provides Postgres and the payment provider; tests provide in-memory fakes and build the same blueprint.
 
 **Use when** you want one policy style across the app, swappable services, or fibers and structured concurrency.
 
@@ -346,11 +346,11 @@ Tests swap `Layer` implementations. The program stays the same.
 
 ```mermaid
 flowchart LR
-    D["Describe: Effect.gen workflow"] --> P["Add policy: timeout, retry"]
-    P --> L{Provide a Layer}
+    D["Draw the blueprint: Effect.gen"] --> P["Add to it: timeout, retry"]
+    P --> L{Supply parts with a Layer}
     L -->|Live| LD[Postgres, payment provider]
     L -->|Test| LT[In-memory fakes]
-    LD --> R[Effect.runPromiseExit]
+    LD --> R["Runtime builds and runs it: Effect.runPromiseExit"]
     LT --> R
     R --> X{{"Exit: success, typed failure, or defect"}}
 ```
@@ -363,7 +363,7 @@ flowchart LR
 
 ### Awaitly
 
-Return `ok(value)` or `err(error)`, then `await` the `AsyncResult`. The `ok`/`err` Result shape matches neverthrow. Results are plain objects (`result.ok`, `result.value`), so `JSON.stringify` and worker boundaries keep them intact.
+Awaitly reads like a conductor's score. You list the steps up front in a `deps` object, and `ErrorsOf<typeof deps>` collects every error those steps can return. Each step returns `ok(value)` or `err(error)`, and you `await` it like any promise. The `ok`/`err` Result shape matches neverthrow. Results are plain objects (`result.ok`, `result.value`), so `JSON.stringify` and worker boundaries keep them intact.
 
 ```typescript
 import { ok, type AsyncResult, type ErrorsOf } from 'awaitly';

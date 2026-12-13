@@ -5,3 +5,4 @@ dist
 .pnpm-store
 *.workflow.md
 *.effect-analysis.md
+_site

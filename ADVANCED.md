@@ -1462,7 +1462,7 @@ export const runPayment = async (
 
 **Fits this constraint:** timeouts, retries, and logging are values on the program. Layers swap Db and Provider in tests. One `Schedule` applies everywhere you pipe it.
 
-**Costs:** Effect is a runtime. The payoff grows as more of the call graph lives inside it. This repo pins `effect@4.1.5`. `Effect.succeed` alone is 27.9 KB gzipped.
+**Costs:** Effect is a runtime. You get more from it as more of the call graph moves inside it. This repo pins `effect@4.2.1`. `Effect.succeed` alone is 27.9 KB gzipped.
 
 ## The Mental Models Explained
 
