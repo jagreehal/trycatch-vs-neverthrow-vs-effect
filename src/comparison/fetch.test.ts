@@ -38,7 +38,7 @@ function setMockFetchResponse(response: typeof mockFetchResponse) {
 }
 
 // Type-safe fetch helpers (mock implementations)
-async function fetchJson<T, E = FetchError>(
+async function fetchJson<T, E extends { readonly type: string } = FetchError>(
   url: string,
   options?: {
     method?: string;

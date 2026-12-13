@@ -23,12 +23,12 @@ const failure = Effect.fail('NOT_FOUND');
 ```
 
 ### Awaitly
-Same shape as neverthrow: `{ ok: true, value: ... }` or `{ ok: false, error: ... }`.
+Same shape as neverthrow: `{ ok: true, value: ... }` or `{ ok: false, error: ... }`. Errors are tagged objects (`{ type: '...' }`), not bare strings.
 
 ```typescript
 import { ok, err } from 'awaitly';
 const success = ok({ id: '1' });
-const failure = err('NOT_FOUND');
+const failure = err({ type: 'NOT_FOUND' });
 ```
 
 ---
@@ -181,7 +181,7 @@ Effect.tryPromise({
 `step.try()` inside a workflow (run or createWorkflow). Converts thrown exceptions to a typed error and exits the workflow.
 ```typescript
 // Inside run() or createWorkflow callback:
-return await step.try('apiCall', () => api.call(), { error: 'API_ERROR' });
+return await step.try('apiCall', () => api.call(), { error: { type: 'API_ERROR' } });
 ```
 
 ---
@@ -230,10 +230,10 @@ fetchUser('999').orElse(() => ok(defaultUser))
 ```
 
 ### Effect
-`Effect.catch()`.
+`Effect.orElseSucceed()`.
 ```typescript
 fetchUser('999').pipe(
-  Effect.catch(() => Effect.succeed(defaultUser))
+  Effect.orElseSucceed(() => defaultUser)
 )
 ```
 
@@ -268,7 +268,17 @@ How do you prevent cascading failures?
 Manual implementation required.
 
 ### Effect
-Manual implementation or community libraries.
+`CircuitBreaker` from `effect/persistence`, marked experimental in Effect 4.2.
+```typescript
+import { CircuitBreaker } from 'effect/persistence';
+
+const breaker = yield* CircuitBreaker.make({
+  tripPolicy: CircuitBreaker.consecutive(2),
+  openDuration: '30 seconds',
+});
+
+const charge = chargeCard.pipe(breaker.execute({ key: 'payments' }));
+```
 
 ### awaitly
 Built-in `createCircuitBreaker` with presets.
@@ -292,7 +302,16 @@ How do you control throughput?
 Manual implementation required.
 
 ### Effect
-Manual implementation required.
+The `concurrency` option caps parallel work. `RateLimiter` from `effect/persistence` (marked unstable in Effect 4.2) limits calls per window and can delay or fail the extra ones.
+```typescript
+import { RateLimiter } from 'effect/persistence';
+
+Effect.forEach(pages, fetchPage, { concurrency: 3 });
+
+const withRateLimit = yield* RateLimiter.makeWithRateLimiter;
+const limit = withRateLimit({ key: 'api', limit: 10, window: '1 second', onExceeded: 'delay' });
+const data = yield* callApi.pipe(limit);
+```
 
 ### awaitly
 Built-in `createRateLimiter` and `createConcurrencyLimiter`.
@@ -351,7 +370,13 @@ How do you apply consistent retry/timeout behavior?
 Manual wrappers.
 
 ### Effect
-Via `Schedule` composition.
+`Effect.retry()` takes a `Schedule`, and `Effect.timeout()` adds a `TimeoutError` to the error type.
+```typescript
+fetchUser(id).pipe(
+  Effect.retry({ schedule: Schedule.exponential('100 millis'), times: 3 }),
+  Effect.timeout('5 seconds')
+)
+```
 
 ### awaitly
 Built-in policy system with presets.
@@ -500,6 +525,61 @@ const result = await tryAsync(
 
 ---
 
+## 14. Errors vs Defects
+
+Where does an exception you did not plan for end up?
+
+### Neverthrow
+It escapes as a rejected promise unless you wrap the call with `ResultAsync.fromPromise()`.
+
+### Effect
+Expected failures go in `E`. A throw inside `Effect.sync` becomes a defect: the type stays `never`, and the `Exit` records it.
+```typescript
+const parseCachedSettings = Effect.sync(() => JSON.parse(cached)); // Effect<unknown, never>
+
+const exit = await Effect.runPromiseExit(parseCachedSettings);
+Exit.hasDies(exit); // true when JSON.parse threw
+```
+
+### awaitly
+`run()` and `createWorkflow` catch the throw and add `UnexpectedError` to the error union, so the caller gets a Result back.
+```typescript
+import { run, UnexpectedError } from 'awaitly';
+
+const result = await run(async () => JSON.parse(cached));
+if (!result.ok && result.error instanceof UnexpectedError) {
+  // log result.error.cause and alert
+}
+```
+
+---
+
+## 15. Cancellation
+
+One parallel task fails. What happens to the others?
+
+### Neverthrow
+`ResultAsync.combine()` waits on promises that have already started. They keep running.
+
+### Effect
+`Effect.all()` interrupts the other fibers. `Effect.tryPromise((signal) => ...)` passes an `AbortSignal`, so interruption aborts the request too.
+```typescript
+Effect.all([uploadImage, validateImage], { concurrency: 'unbounded' })
+// validateImage fails -> uploadImage is interrupted and its fetch aborted
+```
+
+### awaitly
+`step.all()` returns the first error and the other steps run to completion. For cancellation, `step.withTimeout()` with `signal: true` passes an `AbortSignal` and aborts it when the timeout fires.
+```typescript
+const data = await step.withTimeout(
+  'fetchData',
+  (signal) => deps.fetchData(signal),
+  { ms: 5000, signal: true }
+);
+```
+
+---
+
 ## Summary
 
 | Feature | neverthrow | Effect | Awaitly |
@@ -507,10 +587,12 @@ const result = await tryAsync(
 | **Paradigm** | Method chains | Describe, then run | Results; workflows optional |
 | **Syntax** | `.andThen().map()` | `yield* Effect...` | Manual / `run(deps, fn)` / `step` |
 | **Error union** | You declare it | Inferred on `Effect<A, E, R>` | `ErrorsOf` / `run` / `createWorkflow` |
-| **Circuit breaker** | You write it | Compose from `Schedule` | `createCircuitBreaker` (optional) |
-| **Rate limit** | You write it | `Schedule` / platform limiter | `createRateLimiter` (optional) |
+| **Circuit breaker** | You write it | `CircuitBreaker` (experimental) | `createCircuitBreaker` (optional) |
+| **Rate limit** | You write it | `RateLimiter` (unstable), `concurrency` option | `createRateLimiter`, `createConcurrencyLimiter` (optional) |
 | **Saga** | You write it | You write it | `createSagaWorkflow` (optional) |
-| **Retry / timeout** | You write it | `Schedule` | Step options / policies (optional) |
+| **Retry / timeout** | You write it | `Effect.retry` + `Schedule`, `Effect.timeout` | Step options / policies (optional) |
+| **Unplanned throws** | Rejected promise | Defect, outside `E` | `UnexpectedError` in the union |
+| **Cancel on failure** | You write it | `Effect.all` interrupts siblings | `AbortSignal` on `step.withTimeout` |
 | **Durable execution** | You persist it | You persist it | `durable` (optional) |
 | **Streaming** | You write it | `Stream` module | `awaitly/durable` (optional) |
 | **Composition** | Method chaining | pipe / flow / gen | Sync `andThen`/`map`; async via `run` |

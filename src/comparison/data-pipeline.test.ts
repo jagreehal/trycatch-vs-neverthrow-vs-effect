@@ -43,6 +43,10 @@ type Analytics = { userId: UserId; postsCount: number; commentsCount: number };
 type FetchError = 'USER_NOT_FOUND' | 'POSTS_FETCH_FAILED' | 'COMMENTS_FETCH_FAILED';
 type ProcessError = 'ANALYTICS_FAILED';
 
+// awaitly 7 uses tagged errors ({ type }); neverthrow/Effect keep string literals
+type TaggedFetchError = { type: FetchError };
+type TaggedProcessError = { type: ProcessError };
+
 // ============================================================================
 // Shared Dependencies (simulating slow/unreliable APIs)
 // ============================================================================
@@ -106,32 +110,32 @@ const processAnalyticsImpl = async (
 // Workflow Implementation
 // ============================================================================
 
-const fetchUser = (userId: UserId): AsyncResult<User, FetchError> =>
+const fetchUser = (userId: UserId): AsyncResult<User, TaggedFetchError> =>
   tryAsync(
     async () => await fetchUserImpl(userId),
-    () => 'USER_NOT_FOUND'
+    () => ({ type: 'USER_NOT_FOUND' })
   );
 
-const fetchPosts = (userId: UserId): AsyncResult<Post[], FetchError> =>
+const fetchPosts = (userId: UserId): AsyncResult<Post[], TaggedFetchError> =>
   tryAsync(
     async () => await fetchPostsImpl(userId),
-    () => 'POSTS_FETCH_FAILED'
+    () => ({ type: 'POSTS_FETCH_FAILED' })
   );
 
-const fetchComments = (postId: string): AsyncResult<Comment[], FetchError> =>
+const fetchComments = (postId: string): AsyncResult<Comment[], TaggedFetchError> =>
   tryAsync(
     async () => await fetchCommentsImpl(postId),
-    () => 'COMMENTS_FETCH_FAILED'
+    () => ({ type: 'COMMENTS_FETCH_FAILED' })
   );
 
 const processAnalytics = (
   user: User,
   posts: Post[],
   comments: Comment[]
-): AsyncResult<Analytics, ProcessError> =>
+): AsyncResult<Analytics, TaggedProcessError> =>
   tryAsync(
     async () => await processAnalyticsImpl(user, posts, comments),
-    () => 'ANALYTICS_FAILED'
+    () => ({ type: 'ANALYTICS_FAILED' })
   );
 
 export async function dataPipelineWorkflow(
@@ -141,7 +145,7 @@ export async function dataPipelineWorkflow(
     onEvent?: (event: any) => void;
     resumeState?: { steps: Map<string, SavedStepEntry> };
   }
-): AsyncResult<Analytics, FetchError | ProcessError | UnexpectedError> {
+): AsyncResult<Analytics, TaggedFetchError | TaggedProcessError | UnexpectedError> {
   // Awaitly 4.1: optional options accept `undefined`, so a possibly-undefined
   // value forwards straight through even with exactOptionalPropertyTypes on.
   const workflow = createWorkflow('dataPipeline', { fetchUser, fetchPosts, fetchComments, processAnalytics }, {
@@ -395,13 +399,9 @@ describe('Data Pipeline', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        if (typeof result.error === 'string') {
-          expect(['USER_NOT_FOUND', 'POSTS_FETCH_FAILED', 'COMMENTS_FETCH_FAILED', 'ANALYTICS_FAILED']).toContain(
-            result.error
-          );
-        } else {
-          expect(result.error.type).toBe('UNEXPECTED_ERROR');
-        }
+        expect(['USER_NOT_FOUND', 'POSTS_FETCH_FAILED', 'COMMENTS_FETCH_FAILED', 'ANALYTICS_FAILED']).toContain(
+          result.error.type
+        );
       }
     });
   });

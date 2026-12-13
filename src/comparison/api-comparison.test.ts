@@ -22,7 +22,6 @@ import {
 // awaitly imports
 // ─────────────────────────────────────────────────────────────────────────────
 import {
-  AWAITLY_UNEXPECTED,
   ok,
   err,
   allAsync,
@@ -32,13 +31,22 @@ import {
   mapError,
   run,
   createWorkflow,
+  createCircuitBreaker,
+  createConcurrencyLimiter,
+  createRateLimiter,
+  isCircuitOpenError,
+  UnexpectedError,
   type AsyncResult,
 } from 'awaitly';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // effect imports
 // ─────────────────────────────────────────────────────────────────────────────
-import { Effect, Cause } from 'effect';
+import { Effect, Cause, Data, Exit, Layer, Schedule } from 'effect';
+// RateLimiter is marked unstable and CircuitBreaker experimental in Effect 4.2
+// @effect-diagnostics unstableApiUsage:off
+// @effect-diagnostics experimentalApiUsage:off
+import { CircuitBreaker, RateLimiter } from 'effect/persistence';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared types for examples
@@ -63,12 +71,12 @@ describe('1. Basic Result construction', () => {
 
   it('workflow: ok() and err()', () => {
     const success = ok({ id: '1', name: 'Alice' });
-    const failure = err('NOT_FOUND' as const);
+    const failure = err({ type: 'NOT_FOUND' });
 
     expect(success.ok).toBe(true);
     expect(failure.ok).toBe(false);
     expect(success.ok && success.value).toEqual({ id: '1', name: 'Alice' });
-    expect(!failure.ok && failure.error).toBe('NOT_FOUND');
+    expect(!failure.ok && failure.error).toEqual({ type: 'NOT_FOUND' });
   });
 
   it('effect: Effect.succeed() and Effect.fail()', async () => {
@@ -143,15 +151,15 @@ describe('2. Sequential operations', () => {
 
   describe('workflow: step() with async/await', () => {
     // Dependencies return AsyncResult
-    const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
-      Promise.resolve(users[id] ? ok(users[id]) : err('NOT_FOUND'));
+    const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
+      Promise.resolve(users[id] ? ok(users[id]) : err({ type: 'NOT_FOUND' }));
 
-    const fetchPosts = (userId: string): AsyncResult<Post[], 'FETCH_ERROR'> =>
-      Promise.resolve(posts[userId] ? ok(posts[userId]) : err('FETCH_ERROR'));
+    const fetchPosts = (userId: string): AsyncResult<Post[], { type: 'FETCH_ERROR' }> =>
+      Promise.resolve(posts[userId] ? ok(posts[userId]) : err({ type: 'FETCH_ERROR' }));
 
     const fetchComments = (
       postId: string
-    ): AsyncResult<Comment[], 'COMMENTS_ERROR'> =>
+    ): AsyncResult<Comment[], { type: 'COMMENTS_ERROR' }> =>
       Promise.resolve(ok([{ id: 'c1', text: 'Great post!', postId }]));
 
     it('uses step() with natural async/await', async () => {
@@ -194,19 +202,19 @@ describe('2. Sequential operations', () => {
   });
 
   describe('workflow: run() with closures (same as createWorkflow)', () => {
-    const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
-      Promise.resolve(users[id] ? ok(users[id]) : err('NOT_FOUND'));
+    const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
+      Promise.resolve(users[id] ? ok(users[id]) : err({ type: 'NOT_FOUND' }));
 
-    const fetchPosts = (userId: string): AsyncResult<Post[], 'FETCH_ERROR'> =>
-      Promise.resolve(posts[userId] ? ok(posts[userId]) : err('FETCH_ERROR'));
+    const fetchPosts = (userId: string): AsyncResult<Post[], { type: 'FETCH_ERROR' }> =>
+      Promise.resolve(posts[userId] ? ok(posts[userId]) : err({ type: 'FETCH_ERROR' }));
 
     const fetchComments = (
       postId: string
-    ): AsyncResult<Comment[], 'COMMENTS_ERROR'> =>
+    ): AsyncResult<Comment[], { type: 'COMMENTS_ERROR' }> =>
       Promise.resolve(ok([{ id: 'c1', text: 'Great post!', postId }]));
 
     it('uses run() with step() and closure deps', async () => {
-      type LoadErrors = 'NOT_FOUND' | 'FETCH_ERROR' | typeof AWAITLY_UNEXPECTED;
+      type LoadErrors = { type: 'NOT_FOUND' } | { type: 'FETCH_ERROR' } | { type: 'UNEXPECTED' };
 
       const result = await run<{ user: User; posts: Post[] }, LoadErrors>(
         async ({ step }) => {
@@ -214,7 +222,7 @@ describe('2. Sequential operations', () => {
           const userPosts = await step('getPosts', () => fetchPosts(user.id));
           return { user, posts: userPosts };
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(result.ok).toBe(true);
@@ -226,10 +234,10 @@ describe('2. Sequential operations', () => {
 
     it('run() stays flat with 3+ operations', async () => {
       type LoadErrors =
-        | 'NOT_FOUND'
-        | 'FETCH_ERROR'
-        | 'COMMENTS_ERROR'
-        | typeof AWAITLY_UNEXPECTED;
+        | { type: 'NOT_FOUND' }
+        | { type: 'FETCH_ERROR' }
+        | { type: 'COMMENTS_ERROR' }
+        | { type: 'UNEXPECTED' };
 
       const result = await run<
         { user: User; posts: Post[]; comments: Comment[] },
@@ -243,7 +251,7 @@ describe('2. Sequential operations', () => {
           );
           return { user, posts: userPosts, comments };
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(result.ok).toBe(true);
@@ -344,20 +352,20 @@ describe('3. Error type inference', () => {
   });
 
   describe('workflow: automatic error unions', () => {
-    const validateEmail = (email: string): AsyncResult<string, 'INVALID_EMAIL'> =>
-      Promise.resolve(email.includes('@') ? ok(email) : err('INVALID_EMAIL'));
+    const validateEmail = (email: string): AsyncResult<string, { type: 'INVALID_EMAIL' }> =>
+      Promise.resolve(email.includes('@') ? ok(email) : err({ type: 'INVALID_EMAIL' }));
 
     const validatePassword = (
       password: string
-    ): AsyncResult<string, 'WEAK_PASSWORD'> =>
+    ): AsyncResult<string, { type: 'WEAK_PASSWORD' }> =>
       Promise.resolve(
-        password.length >= 8 ? ok(password) : err('WEAK_PASSWORD')
+        password.length >= 8 ? ok(password) : err({ type: 'WEAK_PASSWORD' })
       );
 
     const createUser = (
       email: string,
       _password: string
-    ): AsyncResult<User, 'DB_ERROR'> =>
+    ): AsyncResult<User, { type: 'DB_ERROR' }> =>
       Promise.resolve(ok({ id: '1', name: 'New User', email }));
 
     it('infers error union from dependencies automatically', async () => {
@@ -388,34 +396,34 @@ describe('3. Error type inference', () => {
       if (!badResult.ok) {
         // TypeScript knows this can only be one of the expected errors
         expect(['INVALID_EMAIL', 'WEAK_PASSWORD', 'DB_ERROR']).toContain(
-          badResult.error
+          badResult.error.type
         );
       }
     });
   });
 
   describe('awaitly: run(deps, fn) infers the error union', () => {
-    const validateEmail = (email: string): AsyncResult<string, 'INVALID_EMAIL'> =>
-      Promise.resolve(email.includes('@') ? ok(email) : err('INVALID_EMAIL'));
+    const validateEmail = (email: string): AsyncResult<string, { type: 'INVALID_EMAIL' }> =>
+      Promise.resolve(email.includes('@') ? ok(email) : err({ type: 'INVALID_EMAIL' }));
 
     const validatePassword = (
       password: string
-    ): AsyncResult<string, 'WEAK_PASSWORD'> =>
+    ): AsyncResult<string, { type: 'WEAK_PASSWORD' }> =>
       Promise.resolve(
-        password.length >= 8 ? ok(password) : err('WEAK_PASSWORD')
+        password.length >= 8 ? ok(password) : err({ type: 'WEAK_PASSWORD' })
       );
 
     const createUser = (
       email: string,
       _password: string
-    ): AsyncResult<User, 'DB_ERROR'> =>
+    ): AsyncResult<User, { type: 'DB_ERROR' }> =>
       Promise.resolve(ok({ id: '1', name: 'New User', email }));
 
     type SignUpError =
-      | 'INVALID_EMAIL'
-      | 'WEAK_PASSWORD'
-      | 'DB_ERROR'
-      | typeof AWAITLY_UNEXPECTED;
+      | { type: 'INVALID_EMAIL' }
+      | { type: 'WEAK_PASSWORD' }
+      | { type: 'DB_ERROR' }
+      | { type: 'UNEXPECTED' };
 
     it('deps-first run() needs no type parameters and no cast', async () => {
       const deps = { validateEmail, validatePassword, createUser };
@@ -437,7 +445,7 @@ describe('3. Error type inference', () => {
 
       expect(badResult.ok).toBe(false);
       if (!badResult.ok) {
-        expect(badResult.error).toBe('INVALID_EMAIL');
+        expect(badResult.error).toEqual({ type: 'INVALID_EMAIL' });
       }
     });
 
@@ -454,7 +462,7 @@ describe('3. Error type inference', () => {
             createUser(email, password)
           );
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(result.ok).toBe(true);
@@ -471,13 +479,13 @@ describe('3. Error type inference', () => {
             createUser(email, password)
           );
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(badResult.ok).toBe(false);
       if (!badResult.ok) {
         expect(['INVALID_EMAIL', 'WEAK_PASSWORD', 'DB_ERROR']).toContain(
-          badResult.error
+          badResult.error.type
         );
       }
     });
@@ -563,10 +571,10 @@ describe('4. Wrapping throwing code', () => {
   describe('workflow: step.try()', () => {
     // For proper error typing, use createWorkflow
     // Define a wrapper that returns AsyncResult
-    const wrappedRiskyOp = (shouldFail: boolean): AsyncResult<string, 'OPERATION_FAILED'> =>
+    const wrappedRiskyOp = (shouldFail: boolean): AsyncResult<string, { type: 'OPERATION_FAILED' }> =>
       riskyOperation(shouldFail)
         .then((v) => ok(v))
-        .catch(() => err('OPERATION_FAILED'));
+        .catch(() => err({ type: 'OPERATION_FAILED' }));
 
     it('wraps throwing code with typed error', async () => {
       const workflow = createWorkflow('wrappedRiskyOp', { wrappedRiskyOp });
@@ -587,7 +595,7 @@ describe('4. Wrapping throwing code', () => {
       });
 
       expect(result.ok).toBe(false);
-      expect(!result.ok && result.error).toBe('OPERATION_FAILED');
+      expect(!result.ok && result.error).toEqual({ type: 'OPERATION_FAILED' });
     });
 
     it('supports step.try with error mapping in workflow', async () => {
@@ -598,29 +606,29 @@ describe('4. Wrapping throwing code', () => {
       const result = await workflow.run(async ({ step, deps }) => {
         // step.try catches throws and maps them to typed errors
         return await step.try('riskyOp', () => riskyOperation(true), {
-          error: 'OPERATION_FAILED',
+          error: { type: 'OPERATION_FAILED' },
         });
       });
 
       expect(result.ok).toBe(false);
       // When using step.try, the error is the mapped error
       if (!result.ok) {
-        expect(result.error).toBe('OPERATION_FAILED');
+        expect(result.error).toEqual({ type: 'OPERATION_FAILED' });
       }
     });
   });
 
   describe('workflow: run() with step.try()', () => {
     it('run() wraps throwing code with step.try', async () => {
-      type RunErrors = 'OPERATION_FAILED' | typeof AWAITLY_UNEXPECTED;
+      type RunErrors = { type: 'OPERATION_FAILED' } | { type: 'UNEXPECTED' };
 
       const result = await run<string, RunErrors>(
         async ({ step }) => {
           return await step.try('riskyOp', () => riskyOperation(false), {
-            error: 'OPERATION_FAILED',
+            error: { type: 'OPERATION_FAILED' },
           });
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(result.ok).toBe(true);
@@ -628,19 +636,19 @@ describe('4. Wrapping throwing code', () => {
     });
 
     it('run() step.try catches throws and maps to typed error', async () => {
-      type RunErrors = 'OPERATION_FAILED' | typeof AWAITLY_UNEXPECTED;
+      type RunErrors = { type: 'OPERATION_FAILED' } | { type: 'UNEXPECTED' };
 
       const result = await run<string, RunErrors>(
         async ({ step }) => {
           return await step.try('riskyOp', () => riskyOperation(true), {
-            error: 'OPERATION_FAILED',
+            error: { type: 'OPERATION_FAILED' },
           });
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(result.ok).toBe(false);
-      if (!result.ok) expect(result.error).toBe('OPERATION_FAILED');
+      if (!result.ok) expect(result.error).toEqual({ type: 'OPERATION_FAILED' });
     });
   });
 
@@ -676,19 +684,19 @@ describe('4. Wrapping throwing code', () => {
 // 5. PARALLEL OPERATIONS
 // ─────────────────────────────────────────────────────────────────────────────
 describe('5. Parallel operations', () => {
-  const fetchUser = (id: string): AsyncResult<User, 'USER_NOT_FOUND'> =>
+  const fetchUser = (id: string): AsyncResult<User, { type: 'USER_NOT_FOUND' }> =>
     Promise.resolve(
       id === '1'
         ? ok({ id, name: 'Alice', email: 'alice@example.com' })
-        : err('USER_NOT_FOUND')
+        : err({ type: 'USER_NOT_FOUND' })
     );
 
-  const fetchPosts = (userId: string): AsyncResult<Post[], 'POSTS_ERROR'> =>
+  const fetchPosts = (userId: string): AsyncResult<Post[], { type: 'POSTS_ERROR' }> =>
     Promise.resolve(ok([{ id: 'p1', title: 'Post 1', authorId: userId }]));
 
   const fetchComments = (
     postId: string
-  ): AsyncResult<Comment[], 'COMMENTS_ERROR'> =>
+  ): AsyncResult<Comment[], { type: 'COMMENTS_ERROR' }> =>
     Promise.resolve(ok([{ id: 'c1', text: 'Comment 1', postId }]));
 
   describe('neverthrow: Result.combine()', () => {
@@ -763,10 +771,10 @@ describe('5. Parallel operations', () => {
   describe('workflow: run() with step.all()', () => {
     it('run() fetches user then runs step.all', async () => {
       type RunErrors =
-        | 'USER_NOT_FOUND'
-        | 'POSTS_ERROR'
-        | 'COMMENTS_ERROR'
-        | typeof AWAITLY_UNEXPECTED;
+        | { type: 'USER_NOT_FOUND' }
+        | { type: 'POSTS_ERROR' }
+        | { type: 'COMMENTS_ERROR' }
+        | { type: 'UNEXPECTED' };
 
       const result = await run<
         { user: User; posts: Post[]; comments: Comment[] },
@@ -783,7 +791,7 @@ describe('5. Parallel operations', () => {
           );
           return { user, posts, comments };
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(result.ok).toBe(true);
@@ -877,13 +885,13 @@ describe('6. Collecting all errors', () => {
 
   describe('workflow: allSettled()', () => {
     const validateEmail = (email: string) =>
-      email.includes('@') ? ok(email) : err('INVALID_EMAIL' as const);
+      email.includes('@') ? ok(email) : err({ type: 'INVALID_EMAIL' });
 
     const validatePassword = (password: string) =>
-      password.length >= 8 ? ok(password) : err('WEAK_PASSWORD' as const);
+      password.length >= 8 ? ok(password) : err({ type: 'WEAK_PASSWORD' });
 
     const validateUsername = (username: string) =>
-      username.length >= 3 ? ok(username) : err('INVALID_USERNAME');
+      username.length >= 3 ? ok(username) : err({ type: 'INVALID_USERNAME' });
 
     it('collects all errors for form validation', () => {
       const result = allSettled([
@@ -895,9 +903,9 @@ describe('6. Collecting all errors', () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.error.map((e) => e.error)).toEqual([
-          'INVALID_EMAIL',
-          'WEAK_PASSWORD',
-          'INVALID_USERNAME',
+          { type: 'INVALID_EMAIL' },
+          { type: 'WEAK_PASSWORD' },
+          { type: 'INVALID_USERNAME' },
         ]);
       }
     });
@@ -997,11 +1005,11 @@ describe('7. Error recovery', () => {
   });
 
   describe('awaitly: inline conditional recovery', () => {
-    const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+    const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
       Promise.resolve(
         id === '1'
           ? ok({ id, name: 'Alice', email: 'alice@example.com' })
-          : err('NOT_FOUND')
+          : err({ type: 'NOT_FOUND' })
       );
 
     it('recovers using conditional logic with createWorkflow', async () => {
@@ -1012,7 +1020,7 @@ describe('7. Error recovery', () => {
         const userResult = await deps.fetchUser('999');
 
         // Handle recovery inline
-        if (!userResult.ok && userResult.error === 'NOT_FOUND') {
+        if (!userResult.ok && userResult.error.type === 'NOT_FOUND') {
           return defaultUser;
         }
 
@@ -1031,7 +1039,7 @@ describe('7. Error recovery', () => {
 
       const user = match(userResult, {
         ok: (value) => value,
-        err: (error) => (error === 'NOT_FOUND' ? defaultUser : defaultUser),
+        err: (error) => (error.type === 'NOT_FOUND' ? defaultUser : defaultUser),
       });
 
       expect(user.name).toBe('Guest');
@@ -1039,31 +1047,31 @@ describe('7. Error recovery', () => {
   });
 
   describe('awaitly run(): recovery at boundary', () => {
-    const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+    const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
       Promise.resolve(
         id === '1'
           ? ok({ id, name: 'Alice', email: 'alice@example.com' })
-          : err('NOT_FOUND')
+          : err({ type: 'NOT_FOUND' })
       );
 
     it('run() with step then recover at boundary', async () => {
-      type RunErrors = 'NOT_FOUND' | typeof AWAITLY_UNEXPECTED;
+      type RunErrors = { type: 'NOT_FOUND' } | { type: 'UNEXPECTED' };
 
       const result = await run<User, RunErrors>(
         async ({ step }) => {
           return await step('getUser', () => fetchUser('999'));
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       const user =
-        result.ok ? result.value : result.error === 'NOT_FOUND' ? defaultUser : null;
+        result.ok ? result.value : result.error.type === 'NOT_FOUND' ? defaultUser : null;
       expect(user).not.toBeNull();
       expect(user!.name).toBe('Guest');
     });
   });
 
-  describe('effect: Effect.catch() for error recovery', () => {
+  describe('effect: Effect.orElseSucceed() for error recovery', () => {
     const fetchUser = (id: string): Effect.Effect<User, 'NOT_FOUND'> =>
       id === '1'
         ? Effect.succeed({ id, name: 'Alice', email: 'alice@example.com' })
@@ -1072,12 +1080,7 @@ describe('7. Error recovery', () => {
     it('recovers from errors with fallback', async () => {
       const result = await Effect.runPromise(
         fetchUser('999').pipe(
-          Effect.catch((error) => {
-            if (error === 'NOT_FOUND') {
-              return Effect.succeed(defaultUser);
-            }
-            return Effect.fail(error);
-          })
+          Effect.orElseSucceed(() => defaultUser)
         )
       );
 
@@ -1118,11 +1121,11 @@ describe('8. Transformations', () => {
   });
 
   describe('workflow: map() and mapError()', () => {
-    const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+    const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
       Promise.resolve(
         id === '1'
           ? ok({ id, name: 'Alice', email: 'alice@example.com' })
-          : err('NOT_FOUND')
+          : err({ type: 'NOT_FOUND' })
       );
 
     it('transforms success values', async () => {
@@ -1136,12 +1139,14 @@ describe('8. Transformations', () => {
     it('transforms error values', async () => {
       const userResult = await fetchUser('999');
       const enrichedResult = mapError(userResult, (error) => ({
-        code: error,
+        type: 'USER_LOOKUP_FAILED',
+        code: error.type,
         message: 'User not found',
       }));
 
       expect(enrichedResult.ok).toBe(false);
       expect(!enrichedResult.ok && enrichedResult.error).toEqual({
+        type: 'USER_LOOKUP_FAILED',
         code: 'NOT_FOUND',
         message: 'User not found',
       });
@@ -1150,7 +1155,7 @@ describe('8. Transformations', () => {
     it('can chain with andThen()', async () => {
       const fetchPosts = (
         userId: string
-      ): AsyncResult<Post[], 'POSTS_ERROR'> =>
+      ): AsyncResult<Post[], { type: 'POSTS_ERROR' }> =>
         Promise.resolve(
           ok([{ id: 'p1', title: 'Post 1', authorId: userId }])
         );
@@ -1233,18 +1238,18 @@ describe('9. Pattern matching', () => {
   });
 
   describe('workflow: match()', () => {
-    const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+    const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
       Promise.resolve(
         id === '1'
           ? ok({ id, name: 'Alice', email: 'alice@example.com' })
-          : err('NOT_FOUND')
+          : err({ type: 'NOT_FOUND' })
       );
 
     it('pattern matches on result', async () => {
       const result = await fetchUser('1');
       const message = match(result, {
         ok: (user) => `Welcome, ${user.name}!`,
-        err: (error) => `Error: ${error}`,
+        err: (error) => `Error: ${error.type}`,
       });
 
       expect(message).toBe('Welcome, Alice!');
@@ -1254,7 +1259,7 @@ describe('9. Pattern matching', () => {
       const result = await fetchUser('1');
       const message = result.ok
         ? `Welcome, ${result.value.name}!`
-        : `Error: ${result.error}`;
+        : `Error: ${result.error.type}`;
 
       expect(message).toBe('Welcome, Alice!');
     });
@@ -1304,28 +1309,28 @@ const R = {
       result.ok ? fn(result.value) : result,
 
   mapError:
-    <E1, E2>(fn: (e: E1) => E2) =>
+    <E1, E2 extends { readonly type: string }>(fn: (e: E1) => E2) =>
     <A>(result: { ok: true; value: A } | { ok: false; error: E1 }): { ok: true; value: A } | { ok: false; error: E2 } =>
       result.ok ? result : err(fn(result.error)),
 };
 
-describe('10. Workflow-only features', () => {
+describe('10. Workflow features, retry and timeout', () => {
   describe('run() with catchUnexpected - typed errors without DI', () => {
-    const getUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+    const getUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
       Promise.resolve(
         id === '1'
           ? ok({ id, name: 'Alice', email: 'alice@example.com' })
-          : err('NOT_FOUND')
+          : err({ type: 'NOT_FOUND' })
       );
 
     it('run() returns typed errors when using catchUnexpected', async () => {
-      type RunErrors = 'NOT_FOUND' | typeof AWAITLY_UNEXPECTED;
+      type RunErrors = { type: 'NOT_FOUND' } | { type: 'UNEXPECTED' };
 
       const okResult = await run<User, RunErrors>(
         async ({ step }) => {
           return await step('getUser', () => getUser('1'));
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(okResult.ok).toBe(true);
@@ -1335,11 +1340,11 @@ describe('10. Workflow-only features', () => {
         async ({ step }) => {
           return await step('getUser', () => getUser('999'));
         },
-        { catchUnexpected: () => AWAITLY_UNEXPECTED }
+        { catchUnexpected: () => ({ type: 'UNEXPECTED' }) }
       );
 
       expect(errResult.ok).toBe(false);
-      if (!errResult.ok) expect(errResult.error).toBe('NOT_FOUND');
+      if (!errResult.ok) expect(errResult.error).toEqual({ type: 'NOT_FOUND' });
     });
   });
 
@@ -1347,9 +1352,9 @@ describe('10. Workflow-only features', () => {
     it('retries operations automatically', async () => {
       let attempts = 0;
 
-      const flakyOperation = (): AsyncResult<string, 'FLAKY_ERROR'> => {
+      const flakyOperation = (): AsyncResult<string, { type: 'FLAKY_ERROR' }> => {
         attempts++;
-        if (attempts < 3) return Promise.resolve(err('FLAKY_ERROR'));
+        if (attempts < 3) return Promise.resolve(err({ type: 'FLAKY_ERROR' }));
         return Promise.resolve(ok('success'));
       };
 
@@ -1360,7 +1365,7 @@ describe('10. Workflow-only features', () => {
           attempts: 5,
           backoff: 'exponential',
           initialDelay: 10,
-          shouldRetry: (error) => error === 'FLAKY_ERROR',
+          shouldRetry: (error) => error.type === 'FLAKY_ERROR',
         });
       });
 
@@ -1386,6 +1391,40 @@ describe('10. Workflow-only features', () => {
 
       expect(result.ok).toBe(false);
       // Timeout results in StepTimeoutError
+    });
+  });
+
+  describe('effect: Effect.retry() with a Schedule', () => {
+    class FlakyError extends Data.TaggedError('FlakyError') {}
+
+    it('retries operations automatically', async () => {
+      let attempts = 0;
+
+      const flakyOperation = Effect.suspend(() => {
+        attempts++;
+        return attempts < 3 ? Effect.fail(new FlakyError()) : Effect.succeed('success');
+      });
+
+      const result = await Effect.runPromise(
+        flakyOperation.pipe(
+          Effect.retry({ schedule: Schedule.exponential('10 millis'), times: 5 })
+        )
+      );
+
+      expect(result).toBe('success');
+      expect(attempts).toBe(3);
+    });
+  });
+
+  describe('effect: Effect.timeout()', () => {
+    it('times out slow operations', async () => {
+      const slowOperation = Effect.sleep('5 seconds').pipe(Effect.as('done'));
+
+      const exit = await Effect.runPromiseExit(
+        slowOperation.pipe(Effect.timeout('50 millis'))
+      );
+
+      expect(Exit.isFailure(exit)).toBe(true);
     });
   });
 
@@ -1422,7 +1461,7 @@ describe('10. Workflow-only features', () => {
     it('emits events for monitoring', async () => {
       const events: Array<{ type: string }> = [];
 
-      const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+      const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
         Promise.resolve(ok({ id, name: 'Alice', email: 'alice@example.com' }));
 
       const workflow = createWorkflow(
@@ -1453,7 +1492,7 @@ describe('10. Workflow-only features', () => {
     it('without key, step_complete is not emitted', async () => {
       const events: Array<{ type: string }> = [];
 
-      const fetchUser = (id: string): AsyncResult<User, 'NOT_FOUND'> =>
+      const fetchUser = (id: string): AsyncResult<User, { type: 'NOT_FOUND' }> =>
         Promise.resolve(ok({ id, name: 'Alice', email: 'alice@example.com' }));
 
       const workflow = createWorkflow(
@@ -1478,7 +1517,7 @@ describe('10. Workflow-only features', () => {
 
   describe('strict mode - close error unions', () => {
     it('maps unexpected errors to known type', async () => {
-      const riskyOp = (): AsyncResult<string, 'KNOWN_ERROR'> => {
+      const riskyOp = (): AsyncResult<string, { type: 'KNOWN_ERROR' }> => {
         throw new Error('Unexpected!');
       };
 
@@ -1486,7 +1525,7 @@ describe('10. Workflow-only features', () => {
         'riskyOp',
         { riskyOp },
         {
-          catchUnexpected: () => 'UNEXPECTED' as const,
+          catchUnexpected: () => ({ type: 'UNEXPECTED' }),
         }
       );
 
@@ -1496,8 +1535,8 @@ describe('10. Workflow-only features', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        // Error is now 'KNOWN_ERROR' | 'UNEXPECTED' (no UnexpectedError)
-        expect(['KNOWN_ERROR', 'UNEXPECTED']).toContain(result.error);
+        // Error is now { type: 'KNOWN_ERROR' } | { type: 'UNEXPECTED' } (no UnexpectedError)
+        expect(['KNOWN_ERROR', 'UNEXPECTED']).toContain(result.error.type);
       }
     });
   });
@@ -1525,7 +1564,7 @@ describe('11. Streaming comparison', () => {
       const parseLine = (line: string) =>
         line.startsWith('VALID:')
           ? ok(line.replace('VALID:', ''))
-          : err('PARSE_ERROR' as const);
+          : err({ type: 'PARSE_ERROR' });
 
       const results = mapStream(lines, parseLine);
 
@@ -1538,7 +1577,7 @@ describe('11. Streaming comparison', () => {
       const items = [
         ok('hello'),
         ok('world'),
-        err('ERROR' as const),
+        err({ type: 'ERROR' }),
         ok('test'),
       ];
 
@@ -1603,8 +1642,8 @@ describe('12. Functional composition comparison', () => {
   });
 
   describe('awaitly: data-first Result combinators (local pipe/R mock)', () => {
-    const validate = (x: number): AsyncResult<number, 'INVALID'> =>
-      Promise.resolve(x > 0 ? ok(x) : err('INVALID'));
+    const validate = (x: number): AsyncResult<number, { type: 'INVALID' }> =>
+      Promise.resolve(x > 0 ? ok(x) : err({ type: 'INVALID' }));
 
     it('composes with pipe and R.andThen', async () => {
       const validated = await validate(5);
@@ -1628,7 +1667,7 @@ describe('12. Functional composition comparison', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('INVALID');
+        expect(result.error).toEqual({ type: 'INVALID' });
       }
     });
 
@@ -1741,6 +1780,295 @@ describe('13. Fetch helpers comparison', () => {
       });
 
       expect(result.ok).toBe(false);
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 14. ERRORS VS DEFECTS
+// ─────────────────────────────────────────────────────────────────────────────
+
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+describe('14. Errors vs defects', () => {
+  describe('awaitly: UnexpectedError joins the error union', () => {
+    const parseRequestBody = (body: string): AsyncResult<unknown, { type: 'INVALID_JSON' }> =>
+      Promise.resolve()
+        .then(() => ok(JSON.parse(body) as unknown))
+        .catch(() => err({ type: 'INVALID_JSON' as const }));
+
+    it('returns the expected error as a value', async () => {
+      const result = await run({ parseRequestBody }, async ({ parseRequestBody }) =>
+        parseRequestBody('{ oops')
+      );
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toEqual({ type: 'INVALID_JSON' });
+    });
+
+    it('turns an unplanned throw into UnexpectedError', async () => {
+      const result = await run(async () => JSON.parse('{ oops') as unknown);
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toBeInstanceOf(UnexpectedError);
+    });
+  });
+
+  describe('effect: defects stay out of E', () => {
+    class InvalidJson extends Data.TaggedError('InvalidJson')<{ readonly input: string }> {}
+
+    const parseRequestBody = (body: string) =>
+      Effect.try({
+        try: () => JSON.parse(body) as unknown,
+        catch: () => new InvalidJson({ input: body }),
+      });
+
+    it('recovers from the expected error by tag', async () => {
+      const result = await Effect.runPromise(
+        parseRequestBody('{ oops').pipe(
+          Effect.catchTag('InvalidJson', (error) => Effect.succeed(`Could not parse: ${error.input}`))
+        )
+      );
+
+      expect(result).toBe('Could not parse: { oops');
+    });
+
+    it('records an unplanned throw as a defect', async () => {
+      // Effect<unknown, never>: the type says it cannot fail
+      const parseCachedSettings = Effect.sync(() => JSON.parse('{ oops') as unknown);
+
+      const exit = await Effect.runPromiseExit(parseCachedSettings);
+
+      expect(Exit.hasDies(exit)).toBe(true);
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 15. CANCELLATION
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('15. Cancellation', () => {
+  describe('awaitly: step.all() returns on the first failure', () => {
+    it('returns the error while the other step runs to completion', async () => {
+      let uploadFinished = false;
+
+      const uploadImage = async (): AsyncResult<string, never> => {
+        await wait(40);
+        uploadFinished = true;
+        return ok('uploaded');
+      };
+      const validateImage = async (): AsyncResult<string, { type: 'IMAGE_REJECTED' }> => {
+        await wait(5);
+        return err({ type: 'IMAGE_REJECTED' });
+      };
+
+      const workflow = createWorkflow('uploadAvatar', { uploadImage, validateImage });
+      const result = await workflow.run(async ({ step, deps }) =>
+        step.all('Upload and validate', {
+          upload: () => deps.uploadImage(),
+          validate: () => deps.validateImage(),
+        })
+      );
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.error).toEqual({ type: 'IMAGE_REJECTED' });
+      expect(uploadFinished).toBe(false);
+
+      await wait(60);
+      expect(uploadFinished).toBe(true);
+    });
+  });
+
+  describe('awaitly: step.withTimeout() passes an AbortSignal', () => {
+    it('aborts the operation when the timeout fires', async () => {
+      let aborted = false;
+
+      const result = await run(async ({ step }) =>
+        step.withTimeout(
+          'slowUpload',
+          (signal: AbortSignal) =>
+            new Promise<ReturnType<typeof ok<string>>>((resolve) => {
+              signal.addEventListener('abort', () => {
+                aborted = true;
+              });
+              setTimeout(() => resolve(ok('uploaded')), 200);
+            }),
+          { ms: 20, signal: true }
+        )
+      );
+
+      expect(result.ok).toBe(false);
+      expect(aborted).toBe(true);
+    });
+  });
+
+  describe('effect: Effect.all() interrupts siblings', () => {
+    class ImageRejected extends Data.TaggedError('ImageRejected') {}
+
+    it('interrupts the other effect and aborts its request', async () => {
+      let aborted = false;
+
+      const uploadImage = Effect.tryPromise(
+        (signal) =>
+          new Promise<string>((resolve) => {
+            signal.addEventListener('abort', () => {
+              aborted = true;
+            });
+            setTimeout(() => resolve('uploaded'), 40);
+          })
+      );
+      const validateImage = Effect.sleep('5 millis').pipe(Effect.andThen(Effect.fail(new ImageRejected())));
+
+      const result = await Effect.runPromise(
+        Effect.all([uploadImage, validateImage], { concurrency: 'unbounded' }).pipe(
+          Effect.catchTag('ImageRejected', () => Effect.succeed('rejected'))
+        )
+      );
+
+      expect(result).toBe('rejected');
+      expect(aborted).toBe(true);
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 16. CONCURRENCY AND RATE LIMITS
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('16. Concurrency and rate limits', () => {
+  const pages = [1, 2, 3, 4, 5, 6];
+
+  describe('awaitly: createConcurrencyLimiter() and createRateLimiter()', () => {
+    it('runs at most three page fetches at once', async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+
+      const fetchPage = async (page: number) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await wait(10);
+        inFlight--;
+        return `page ${page}`;
+      };
+
+      const limiter = createConcurrencyLimiter('pages', { maxConcurrent: 3 });
+      const contents = await limiter.executeAll(pages.map((page) => () => fetchPage(page)));
+
+      expect(contents).toEqual(pages.map((page) => `page ${page}`));
+      expect(maxInFlight).toBe(3);
+    });
+
+    it('rejects a call over the rate limit with a typed error', async () => {
+      const limiter = createRateLimiter('password-reset', {
+        maxPerSecond: 1,
+        burstCapacity: 1,
+        strategy: 'reject',
+      });
+      const sendReset = (): AsyncResult<string, never> => Promise.resolve(ok('sent'));
+
+      const first = await limiter.executeResult(sendReset);
+      const second = await limiter.executeResult(sendReset);
+
+      expect(first.ok).toBe(true);
+      expect(second.ok).toBe(false);
+      if (!second.ok) expect(second.error).toMatchObject({ type: 'RATE_LIMIT_EXCEEDED' });
+    });
+  });
+
+  describe('effect: concurrency option and RateLimiter', () => {
+    it('runs at most three page fetches at once', async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+
+      const fetchPage = (page: number) =>
+        Effect.gen(function* () {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          yield* Effect.sleep('10 millis');
+          inFlight--;
+          return `page ${page}`;
+        });
+
+      const contents = await Effect.runPromise(
+        Effect.forEach(pages, fetchPage, { concurrency: 3 })
+      );
+
+      expect(contents).toEqual(pages.map((page) => `page ${page}`));
+      expect(maxInFlight).toBe(3);
+    });
+
+    it('rejects a call over the rate limit with a typed error', async () => {
+      const program = Effect.gen(function* () {
+        const withRateLimit = yield* RateLimiter.makeWithRateLimiter;
+        const limit = withRateLimit({
+          key: 'password-reset',
+          limit: 1,
+          window: '1 minute',
+          onExceeded: 'fail',
+        });
+        const sendReset = Effect.succeed('sent').pipe(limit);
+
+        const first = yield* sendReset;
+        const second = yield* sendReset.pipe(
+          Effect.catchTag('RateLimiterError', () => Effect.succeed('rate limited'))
+        );
+        return [first, second];
+      }).pipe(Effect.provide(RateLimiter.layer.pipe(Layer.provide(RateLimiter.layerStoreMemory))));
+
+      expect(await Effect.runPromise(program)).toEqual(['sent', 'rate limited']);
+    });
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 17. CIRCUIT BREAKER
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('17. Circuit breaker', () => {
+  describe('awaitly: createCircuitBreaker()', () => {
+    it('rejects calls without running them once the circuit opens', async () => {
+      let calls = 0;
+      const charge = (): AsyncResult<string, { type: 'PAYMENTS_DOWN' }> => {
+        calls++;
+        return Promise.resolve(err({ type: 'PAYMENTS_DOWN' }));
+      };
+
+      const breaker = createCircuitBreaker('payments', { failureThreshold: 2, resetTimeout: 30_000 });
+      await breaker.executeResult(charge);
+      await breaker.executeResult(charge);
+      const third = await breaker.executeResult(charge);
+
+      expect(calls).toBe(2);
+      expect(!third.ok && isCircuitOpenError(third.error)).toBe(true);
+    });
+  });
+
+  describe('effect: CircuitBreaker from effect/persistence', () => {
+    class PaymentsDown extends Data.TaggedError('PaymentsDown') {}
+
+    it('rejects calls without running them once the circuit opens', async () => {
+      let calls = 0;
+
+      const program = Effect.gen(function* () {
+        const breaker = yield* CircuitBreaker.make({
+          tripPolicy: CircuitBreaker.consecutive(2),
+          openDuration: '30 seconds',
+        });
+        const charge = Effect.suspend(() => {
+          calls++;
+          return Effect.fail(new PaymentsDown());
+        }).pipe(breaker.execute({ key: 'payments' }));
+
+        yield* Effect.flip(charge);
+        yield* Effect.flip(charge);
+        return yield* charge.pipe(
+          Effect.catchReason('CircuitBreakerError', 'CircuitOpen', () => Effect.succeed('open'))
+        );
+      }).pipe(Effect.scoped, Effect.provide(CircuitBreaker.layerStoreMemory()));
+
+      expect(await Effect.runPromise(program)).toBe('open');
+      expect(calls).toBe(2);
     });
   });
 });

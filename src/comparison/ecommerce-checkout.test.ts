@@ -63,6 +63,9 @@ const failureCode = <Code extends string>(e: unknown): Code | undefined =>
 type PaymentError = 'PAYMENT_DECLINED' | 'PAYMENT_TIMEOUT';
 type OrderError = 'ORDER_CREATION_FAILED';
 
+// awaitly 7 uses tagged errors ({ type }); neverthrow/Effect keep string literals
+type Tagged<E extends string> = { type: E };
+
 type CheckoutError = ValidationError | InventoryError | PricingError | PaymentError | OrderError;
 
 // ============================================================================
@@ -151,42 +154,42 @@ const createOrderImpl = async (
 // Workflow Implementation
 // ============================================================================
 
-const validateCart = (cart: Cart): AsyncResult<Cart, ValidationError> =>
+const validateCart = (cart: Cart): AsyncResult<Cart, Tagged<ValidationError>> =>
   Promise.resolve(validateCartImpl(cart)).then(result =>
-    result.isOk() ? ok(result.value) : err(result.error)
+    result.isOk() ? ok(result.value) : err({ type: result.error })
   );
 
 const checkInventory = (
   productId: ProductId,
   quantity: number
-): AsyncResult<Inventory, InventoryError> =>
+): AsyncResult<Inventory, Tagged<InventoryError>> =>
   tryAsync(
     async () => await checkInventoryImpl(productId, quantity),
-    (e) => failureCode<InventoryError>(e) ?? 'INVENTORY_UNAVAILABLE'
+    (e) => ({ type: failureCode<InventoryError>(e) ?? 'INVENTORY_UNAVAILABLE' })
   );
 
-const getPricing = (productId: ProductId): AsyncResult<Price, PricingError> =>
+const getPricing = (productId: ProductId): AsyncResult<Price, Tagged<PricingError>> =>
   tryAsync(
     async () => await getPricingImpl(productId),
-    (e) => failureCode<PricingError>(e) ?? 'PRICING_UNAVAILABLE'
+    (e) => ({ type: failureCode<PricingError>(e) ?? 'PRICING_UNAVAILABLE' })
   );
 
 const reserveInventory = (
   productId: ProductId,
   quantity: number
-): AsyncResult<void, InventoryError> =>
+): AsyncResult<void, Tagged<InventoryError>> =>
   tryAsync(
     async () => await reserveInventoryImpl(productId, quantity),
-    (e) => failureCode<InventoryError>(e) ?? 'INVENTORY_UNAVAILABLE'
+    (e) => ({ type: failureCode<InventoryError>(e) ?? 'INVENTORY_UNAVAILABLE' })
   );
 
 const processPayment = (
   paymentMethod: PaymentMethod,
   amount: number
-): AsyncResult<{ transactionId: string }, PaymentError> =>
+): AsyncResult<{ transactionId: string }, Tagged<PaymentError>> =>
   tryAsync(
     async () => await processPaymentImpl(paymentMethod, amount),
-    (e) => failureCode<PaymentError>(e) ?? 'PAYMENT_TIMEOUT'
+    (e) => ({ type: failureCode<PaymentError>(e) ?? 'PAYMENT_TIMEOUT' })
   );
 
 const createOrder = (
@@ -194,10 +197,10 @@ const createOrder = (
   items: CartItem[],
   total: number,
   transactionId: string
-): AsyncResult<Order, OrderError> =>
+): AsyncResult<Order, Tagged<OrderError>> =>
   tryAsync(
     async () => await createOrderImpl(userId, items, total, transactionId),
-    () => 'ORDER_CREATION_FAILED'
+    () => ({ type: 'ORDER_CREATION_FAILED' })
   );
 
 const checkoutDeps = {
@@ -213,7 +216,7 @@ export async function checkoutWorkflow(
   cart: Cart,
   paymentMethod: PaymentMethod,
   overrides?: Partial<typeof checkoutDeps>
-): AsyncResult<Order, CheckoutError | UnexpectedError> {
+): AsyncResult<Order, Tagged<CheckoutError> | UnexpectedError> {
   const workflow = createWorkflow('checkout', checkoutDeps);
 
   return workflow.run(
@@ -224,7 +227,7 @@ export async function checkoutWorkflow(
       key: `validate:${cart.userId}`,
     });
 
-    const inventoryChecks = await step(
+    await step(
       'checkInventory',
       () => allAsync(
         validatedCart.items.map((item: { productId: string; quantity: number }) =>
@@ -233,7 +236,6 @@ export async function checkoutWorkflow(
       ),
       { key: `inventory:${cart.userId}` }
     );
-    void inventoryChecks;
 
     const pricingChecks = await step(
       'getPricing',
@@ -436,7 +438,7 @@ export const checkoutEffect = (
   Effect.gen(function* () {
     const validatedCart = yield* validateCartEffect(cart);
 
-    const [inventories, prices] = yield* Effect.all([
+    const [, prices] = yield* Effect.all([
       Effect.forEach(validatedCart.items, item =>
         checkInventoryEffect(item.productId, item.quantity),
         { concurrency: 'unbounded' }),
@@ -444,7 +446,6 @@ export const checkoutEffect = (
         getPricingEffect(item.productId),
         { concurrency: 'unbounded' }),
     ], { concurrency: 'unbounded' });
-    void inventories;
 
     yield* Effect.forEach(
       validatedCart.items,
@@ -500,7 +501,7 @@ describe('E-commerce Checkout', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('EMPTY_CART');
+        expect(result.error).toEqual({ type: 'EMPTY_CART' });
       }
     });
 
@@ -512,7 +513,7 @@ describe('E-commerce Checkout', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('OUT_OF_STOCK');
+        expect(result.error).toEqual({ type: 'OUT_OF_STOCK' });
       }
     });
 
@@ -524,7 +525,7 @@ describe('E-commerce Checkout', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('INSUFFICIENT_QUANTITY');
+        expect(result.error).toEqual({ type: 'INSUFFICIENT_QUANTITY' });
       }
     });
 
@@ -536,7 +537,7 @@ describe('E-commerce Checkout', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('PAYMENT_DECLINED');
+        expect(result.error).toEqual({ type: 'PAYMENT_DECLINED' });
       }
     });
   });
@@ -715,7 +716,7 @@ describe('Checkout error mapping', () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('INSUFFICIENT_QUANTITY');
+      expect(result.error).toEqual({ type: 'INSUFFICIENT_QUANTITY' });
     }
   });
 
@@ -724,7 +725,7 @@ describe('Checkout error mapping', () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('PRICING_UNAVAILABLE');
+      expect(result.error).toEqual({ type: 'PRICING_UNAVAILABLE' });
     }
   });
 
@@ -733,7 +734,7 @@ describe('Checkout error mapping', () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('INVENTORY_UNAVAILABLE');
+      expect(result.error).toEqual({ type: 'INVENTORY_UNAVAILABLE' });
     }
   });
 });

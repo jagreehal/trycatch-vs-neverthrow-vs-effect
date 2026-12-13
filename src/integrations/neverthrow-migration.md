@@ -23,17 +23,17 @@ const result = await fetchUser('1')
   .andThen((user) => fetchPosts(user.id))
   .map((posts) => posts.length);
 
-// awaitly Level 1: same functions, plain async Results
+// awaitly Level 1: same functions, plain async Results (tagged errors)
 import { ok, err, andThen, map, type AsyncResult } from 'awaitly';
 
 const fetchUserAwaitly = async (
   id: string,
-): AsyncResult<User, 'NOT_FOUND' | 'FETCH_ERROR'> => {
+): AsyncResult<User, { type: 'NOT_FOUND' } | { type: 'FETCH_ERROR' }> => {
   try {
     const user = await api.getUser(id);
-    return user ? ok(user) : err('NOT_FOUND');
+    return user ? ok(user) : err({ type: 'NOT_FOUND' });
   } catch {
-    return err('FETCH_ERROR');
+    return err({ type: 'FETCH_ERROR' });
   }
 };
 
@@ -180,25 +180,27 @@ const createUser = (data: UserInput): ResultAsync<User, CreateUserError> =>
     );
 
 // After: Awaitly
-import { ok, err, run, type AsyncResult } from 'awaitly';
+import { ok, err, run, type Result } from 'awaitly';
 
-const validateEmail = (email: string): Result<string, 'INVALID_EMAIL'> =>
-  email.includes('@') ? ok(email) : err('INVALID_EMAIL');
+const validateEmail = (
+  email: string
+): Result<string, { type: 'INVALID_EMAIL' }> =>
+  email.includes('@') ? ok(email) : err({ type: 'INVALID_EMAIL' });
 
 const createUser = (data: UserInput) =>
-  run<User, 'INVALID_EMAIL' | 'DB_ERROR'>(async ({ step }) => {
+  run<User, { type: 'INVALID_EMAIL' } | { type: 'DB_ERROR' }>(async ({ step }) => {
     const email = await step('validateEmail', () => validateEmail(data.email));
 
     const user = await step.try(
       'createUser',
       () => db.createUser({ ...data, email }),
-      { error: 'DB_ERROR' }
+      { error: { type: 'DB_ERROR' } }
     );
 
     return user;
   });
 // createUser(...) resolves to
-//   AsyncResult<User, 'INVALID_EMAIL' | 'DB_ERROR' | UnexpectedError>
+//   AsyncResult<User, { type: 'INVALID_EMAIL' } | { type: 'DB_ERROR' } | UnexpectedError>
 ```
 
 ### Strategy 3: Module-by-Module Rewrite
@@ -407,7 +409,9 @@ ResultAsync.fromPromise(
 );
 
 // awaitly (step ID first, then thunk, then options)
-await step.try('riskyOp', () => riskyOperation(), { error: 'OPERATION_FAILED' });
+await step.try('riskyOp', () => riskyOperation(), {
+  error: { type: 'OPERATION_FAILED' },
+});
 ```
 
 ## Tips

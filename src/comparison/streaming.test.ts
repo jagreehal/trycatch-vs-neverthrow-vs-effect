@@ -77,7 +77,7 @@ type LogLine = {
   message: string;
 };
 
-type ParseError = 'PARSE_ERROR';
+type ParseError = { type: 'PARSE_ERROR' };
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -88,7 +88,7 @@ describe('Streaming: map transformer', () => {
 
     const parseLine = (line: string): Result<LogLine, ParseError> => {
       const parts = line.split('|');
-      if (parts.length !== 2) return err('PARSE_ERROR');
+      if (parts.length !== 2) return err({ type: 'PARSE_ERROR' });
       return ok({
         timestamp: new Date().toISOString(),
         level: parts[0] as LogLine['level'],
@@ -107,7 +107,7 @@ describe('Streaming: map transformer', () => {
 
     const parseLine = (line: string): Result<LogLine, ParseError> => {
       const parts = line.split('|');
-      if (parts.length !== 2) return err('PARSE_ERROR');
+      if (parts.length !== 2) return err({ type: 'PARSE_ERROR' });
       return ok({
         timestamp: new Date().toISOString(),
         level: parts[0] as LogLine['level'],
@@ -141,7 +141,7 @@ describe('Streaming: filter transformer', () => {
   it('handles mixed success and error results', () => {
     const items: Result<LogLine, ParseError>[] = [
       ok({ timestamp: '2024-01-01', level: 'INFO', message: 'Hello' }),
-      err('PARSE_ERROR'),
+      err({ type: 'PARSE_ERROR' }),
       ok({ timestamp: '2024-01-01', level: 'ERROR', message: 'Critical' }),
     ];
 
@@ -177,7 +177,7 @@ describe('Streaming: chunk transformer', () => {
 
 describe('Streaming: collect', () => {
   it('collects all successful results', () => {
-    const items: Result<number, string>[] = [ok(1), ok(2), ok(3)];
+    const items: Result<number, { type: string }>[] = [ok(1), ok(2), ok(3)];
 
     const result = collectStream(items);
 
@@ -188,20 +188,20 @@ describe('Streaming: collect', () => {
   });
 
   it('returns first error encountered', () => {
-    const items: Result<number, string>[] = [ok(1), err('ERROR'), ok(3)];
+    const items: Result<number, { type: string }>[] = [ok(1), err({ type: 'ERROR' }), ok(3)];
 
     const result = collectStream(items);
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('ERROR');
+      expect(result.error).toEqual({ type: 'ERROR' });
     }
   });
 });
 
 describe('Streaming: reduce', () => {
   it('reduces to single value', () => {
-    const items: Result<number, string>[] = [ok(1), ok(2), ok(3), ok(4)];
+    const items: Result<number, { type: string }>[] = [ok(1), ok(2), ok(3), ok(4)];
 
     const result = reduceStream(items, (acc, x) => acc + x, 0);
 
@@ -212,7 +212,7 @@ describe('Streaming: reduce', () => {
   });
 
   it('stops on first error', () => {
-    const items: Result<number, string>[] = [ok(1), ok(2), err('ERROR'), ok(4)];
+    const items: Result<number, { type: string }>[] = [ok(1), ok(2), err({ type: 'ERROR' }), ok(4)];
 
     const result = reduceStream(items, (acc, x) => acc + x, 0);
 
@@ -222,12 +222,12 @@ describe('Streaming: reduce', () => {
 
 describe('Streaming: integration with workflows', () => {
   it('processes stream in workflow with caching', async () => {
-    const processLine = (line: string): AsyncResult<string, 'PROCESS_ERROR'> =>
+    const processLine = (line: string): AsyncResult<string, { type: 'PROCESS_ERROR' }> =>
       Promise.resolve(ok(line.toUpperCase()));
 
     const saveBatch = (
       batch: string[]
-    ): AsyncResult<number, 'SAVE_ERROR'> =>
+    ): AsyncResult<number, { type: 'SAVE_ERROR' }> =>
       Promise.resolve(ok(batch.length));
 
     const workflow = createWorkflow('streamProcess', { processLine, saveBatch });
@@ -265,9 +265,9 @@ describe('Streaming: integration with workflows', () => {
   });
 
   it('handles errors in stream processing', async () => {
-    const processLine = (line: string): AsyncResult<string, 'PROCESS_ERROR'> =>
+    const processLine = (line: string): AsyncResult<string, { type: 'PROCESS_ERROR' }> =>
       line === 'bad'
-        ? Promise.resolve(err('PROCESS_ERROR'))
+        ? Promise.resolve(err({ type: 'PROCESS_ERROR' }))
         : Promise.resolve(ok(line.toUpperCase()));
 
     const workflow = createWorkflow('streamProcess', { processLine });
@@ -286,7 +286,7 @@ describe('Streaming: integration with workflows', () => {
     // Should fail on 'bad' line
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('PROCESS_ERROR');
+      expect(result.error).toEqual({ type: 'PROCESS_ERROR' });
     }
   });
 });

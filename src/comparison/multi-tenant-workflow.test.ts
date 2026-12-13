@@ -42,6 +42,9 @@ type UsageError = 'USAGE_CALCULATION_FAILED';
 
 type MultiTenantError = TenantError | UserError | ResourceError | UsageError | 'NOTIFICATION_FAILED';
 
+// awaitly 7 uses tagged errors ({ type }); neverthrow/Effect keep string literals
+type Tagged<E extends string> = { type: E };
+
 // ============================================================================
 // Shared Dependencies
 // ============================================================================
@@ -127,31 +130,31 @@ const sendBillingNotificationImpl = async (
 // Workflow Implementation
 // ============================================================================
 
-const fetchTenant = (tenantId: TenantId): AsyncResult<Tenant, TenantError> =>
+const fetchTenant = (tenantId: TenantId): AsyncResult<Tenant, Tagged<TenantError>> =>
   tryAsync(
     async () => await fetchTenantImpl(tenantId),
     (e) => {
       if (e instanceof Error && e.message === 'TENANT_NOT_FOUND') {
-        return 'TENANT_NOT_FOUND';
+        return { type: 'TENANT_NOT_FOUND' };
       }
-      return 'TENANT_NOT_FOUND';
+      return { type: 'TENANT_NOT_FOUND' };
     }
   );
 
-const fetchUsers = (tenantId: TenantId): AsyncResult<User[], UserError> =>
+const fetchUsers = (tenantId: TenantId): AsyncResult<User[], Tagged<UserError>> =>
   tryAsync(
     async () => await fetchUsersImpl(tenantId),
-    () => 'USER_NOT_FOUND'
+    () => ({ type: 'USER_NOT_FOUND' })
   );
 
-const fetchResources = (tenantId: TenantId): AsyncResult<Resource[], ResourceError> =>
+const fetchResources = (tenantId: TenantId): AsyncResult<Resource[], Tagged<ResourceError>> =>
   tryAsync(
     async () => await fetchResourcesImpl(tenantId),
     (e) => {
       if (e instanceof Error && e.message === 'RESOURCE_LIMIT_EXCEEDED') {
-        return 'RESOURCE_LIMIT_EXCEEDED';
+        return { type: 'RESOURCE_LIMIT_EXCEEDED' };
       }
-      return 'RESOURCE_FETCH_FAILED';
+      return { type: 'RESOURCE_FETCH_FAILED' };
     }
   );
 
@@ -159,24 +162,24 @@ const calculateUsage = (
   tenant: Tenant,
   users: User[],
   resources: Resource[]
-): AsyncResult<Usage, UsageError> =>
+): AsyncResult<Usage, Tagged<UsageError>> =>
   tryAsync(
     async () => await calculateUsageImpl(tenant, users, resources),
-    () => 'USAGE_CALCULATION_FAILED'
+    () => ({ type: 'USAGE_CALCULATION_FAILED' })
   );
 
 const sendBillingNotification = (
   tenant: Tenant,
   usage: Usage
-): AsyncResult<void, 'NOTIFICATION_FAILED'> =>
+): AsyncResult<void, { type: 'NOTIFICATION_FAILED' }> =>
   tryAsync(
     async () => await sendBillingNotificationImpl(tenant, usage),
-    () => 'NOTIFICATION_FAILED'
+    () => ({ type: 'NOTIFICATION_FAILED' })
   );
 
 export async function multiTenantWorkflow(
   tenantId: TenantId
-): AsyncResult<Usage, MultiTenantError | UnexpectedError> {
+): AsyncResult<Usage, Tagged<MultiTenantError> | UnexpectedError> {
   const workflow = createWorkflow('multiTenant', {
     fetchTenant,
     fetchUsers,
@@ -406,7 +409,7 @@ describe('Multi-Tenant Workflow', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('TENANT_NOT_FOUND');
+        expect(result.error).toEqual({ type: 'TENANT_NOT_FOUND' });
       }
     });
 
@@ -415,7 +418,7 @@ describe('Multi-Tenant Workflow', () => {
 
       expect(result.ok).toBe(false);
       if (!result.ok) {
-        expect(result.error).toBe('RESOURCE_LIMIT_EXCEEDED');
+        expect(result.error).toEqual({ type: 'RESOURCE_LIMIT_EXCEEDED' });
       }
     });
   });
