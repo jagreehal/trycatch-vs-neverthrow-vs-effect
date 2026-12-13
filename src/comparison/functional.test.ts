@@ -8,6 +8,9 @@
 import { describe, it, expect } from 'vitest';
 import { ok, err, type Result, type AsyncResult } from 'awaitly';
 
+// awaitly 7 requires constructed errors to be tagged ({ type: string })
+type ErrorValue = { readonly type: string };
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Local educational mock (not an Awaitly package)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -46,7 +49,7 @@ const R = {
       result.ok ? ok(fn(result.value)) : result,
 
   mapError:
-    <E1, E2>(fn: (e: E1) => E2) =>
+    <E1, E2 extends ErrorValue>(fn: (e: E1) => E2) =>
     <A>(result: Result<A, E1>): Result<A, E2> =>
       result.ok ? result : err(fn(result.error)),
 
@@ -80,7 +83,7 @@ const R = {
     },
 
   filter:
-    <A, E2>(predicate: (a: A) => boolean, error: E2) =>
+    <A, E2 extends ErrorValue>(predicate: (a: A) => boolean, error: E2) =>
     <E1>(result: Result<A, E1>): Result<A, E1 | E2> =>
       result.ok ? (predicate(result.value) ? result : err(error)) : result,
 };
@@ -112,7 +115,7 @@ async function allAsync<T, E>(
 
 function allSettled<T, E>(
   results: Result<T, E>[]
-): Result<T[], { index: number; error: E }[]> {
+): Result<T[], { type: 'ALL_SETTLED_FAILED'; errors: { index: number; error: E }[] }> {
   const values: T[] = [];
   const errors: { index: number; error: E }[] = [];
 
@@ -124,19 +127,19 @@ function allSettled<T, E>(
     }
   });
 
-  return errors.length > 0 ? err(errors) : ok(values);
+  return errors.length > 0 ? err({ type: 'ALL_SETTLED_FAILED', errors }) : ok(values);
 }
 
 async function any<T, E>(
   results: AsyncResult<T, E>[]
-): AsyncResult<T, E[]> {
+): AsyncResult<T, { type: 'ANY_FAILED'; errors: E[] }> {
   const errors: E[] = [];
   for (const resultPromise of results) {
     const result = await resultPromise;
     if (result.ok) return result;
     errors.push(result.error);
   }
-  return err(errors);
+  return err({ type: 'ANY_FAILED', errors });
 }
 
 async function traverse<T, U, E>(
@@ -168,7 +171,7 @@ describe('Functional: pipe', () => {
 
   it('works with Result types', () => {
     const result = pipe(
-      ok(5) as Result<number, string>,
+      ok(5) as Result<number, { type: string }>,
       R.map((x) => x * 2),
       R.map((x) => x + 3)
     );
@@ -192,10 +195,10 @@ describe('Functional: flow', () => {
   });
 
   it('works with Result-returning functions', () => {
-    const validate = (x: number): Result<number, string> =>
-      x > 0 ? ok(x) : err('Must be positive');
+    const validate = (x: number): Result<number, { type: string }> =>
+      x > 0 ? ok(x) : err({ type: 'MUST_BE_POSITIVE' });
 
-    const double = (x: number): Result<number, string> => ok(x * 2);
+    const double = (x: number): Result<number, { type: string }> => ok(x * 2);
 
     const processNumber = flow(
       validate,
@@ -216,7 +219,7 @@ describe('Functional: flow', () => {
 describe('Functional: R.map', () => {
   it('transforms success value', () => {
     const result = pipe(
-      ok(5) as Result<number, string>,
+      ok(5) as Result<number, { type: string }>,
       R.map((x) => x * 2)
     );
 
@@ -228,13 +231,13 @@ describe('Functional: R.map', () => {
 
   it('passes through error', () => {
     const result = pipe(
-      err('ERROR') as Result<number, string>,
+      err({ type: 'ERROR' }) as Result<number, { type: string }>,
       R.map((x: number) => x * 2)
     );
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('ERROR');
+      expect(result.error).toEqual({ type: 'ERROR' });
     }
   });
 });
@@ -242,13 +245,14 @@ describe('Functional: R.map', () => {
 describe('Functional: R.mapError', () => {
   it('transforms error value', () => {
     const result = pipe(
-      err('ERROR') as Result<number, string>,
-      R.mapError((e) => ({ code: e, message: 'Something went wrong' }))
+      err({ type: 'ERROR' }) as Result<number, { type: string }>,
+      R.mapError((e) => ({ type: 'WRAPPED', code: e.type, message: 'Something went wrong' }))
     );
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.error).toEqual({
+        type: 'WRAPPED',
         code: 'ERROR',
         message: 'Something went wrong',
       });
@@ -257,8 +261,8 @@ describe('Functional: R.mapError', () => {
 
   it('passes through success', () => {
     const result = pipe(
-      ok(5) as Result<number, string>,
-      R.mapError((e: string) => ({ code: e }))
+      ok(5) as Result<number, { type: string }>,
+      R.mapError((e: { type: string }) => ({ type: 'WRAPPED', code: e.type }))
     );
 
     expect(result.ok).toBe(true);
@@ -267,10 +271,10 @@ describe('Functional: R.mapError', () => {
 
 describe('Functional: R.andThen', () => {
   it('chains successful operations', () => {
-    const fetchUser = (id: string): Result<{ id: string; name: string }, 'NOT_FOUND'> =>
-      id === '1' ? ok({ id, name: 'Alice' }) : err('NOT_FOUND');
+    const fetchUser = (id: string): Result<{ id: string; name: string }, { type: 'NOT_FOUND' }> =>
+      id === '1' ? ok({ id, name: 'Alice' }) : err({ type: 'NOT_FOUND' });
 
-    const fetchPosts = (userId: string): Result<string[], 'FETCH_ERROR'> =>
+    const fetchPosts = (userId: string): Result<string[], { type: 'FETCH_ERROR' }> =>
       ok([`Post by ${userId}`]);
 
     const result = pipe(
@@ -285,10 +289,10 @@ describe('Functional: R.andThen', () => {
   });
 
   it('short-circuits on error', () => {
-    const fetchUser = (id: string): Result<{ id: string }, 'NOT_FOUND'> =>
-      id === '1' ? ok({ id }) : err('NOT_FOUND');
+    const fetchUser = (id: string): Result<{ id: string }, { type: 'NOT_FOUND' }> =>
+      id === '1' ? ok({ id }) : err({ type: 'NOT_FOUND' });
 
-    const fetchPosts = (userId: string): Result<string[], 'FETCH_ERROR'> =>
+    const fetchPosts = (userId: string): Result<string[], { type: 'FETCH_ERROR' }> =>
       ok([`Post by ${userId}`]);
 
     const result = pipe(
@@ -298,7 +302,7 @@ describe('Functional: R.andThen', () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('NOT_FOUND');
+      expect(result.error).toEqual({ type: 'NOT_FOUND' });
     }
   });
 });
@@ -306,7 +310,7 @@ describe('Functional: R.andThen', () => {
 describe('Functional: R.orElse', () => {
   it('recovers from error', () => {
     const result = pipe(
-      err('NOT_FOUND') as Result<string, string>,
+      err({ type: 'NOT_FOUND' }) as Result<string, { type: string }>,
       R.orElse(() => ok('default'))
     );
 
@@ -318,7 +322,7 @@ describe('Functional: R.orElse', () => {
 
   it('passes through success', () => {
     const result = pipe(
-      ok('value') as Result<string, string>,
+      ok('value') as Result<string, { type: string }>,
       R.orElse(() => ok('default'))
     );
 
@@ -331,12 +335,12 @@ describe('Functional: R.orElse', () => {
 
 describe('Functional: R.unwrapOr', () => {
   it('returns value on success', () => {
-    const value = pipe(ok(5) as Result<number, string>, R.unwrapOr(0));
+    const value = pipe(ok(5) as Result<number, { type: string }>, R.unwrapOr(0));
     expect(value).toBe(5);
   });
 
   it('returns default on error', () => {
-    const value = pipe(err('ERROR') as Result<number, string>, R.unwrapOr(0));
+    const value = pipe(err({ type: 'ERROR' }) as Result<number, { type: string }>, R.unwrapOr(0));
     expect(value).toBe(0);
   });
 });
@@ -346,7 +350,7 @@ describe('Functional: R.tap', () => {
     const sideEffects: number[] = [];
 
     const result = pipe(
-      ok(5) as Result<number, string>,
+      ok(5) as Result<number, { type: string }>,
       R.tap((x) => sideEffects.push(x)),
       R.map((x) => x * 2)
     );
@@ -359,8 +363,8 @@ describe('Functional: R.tap', () => {
 describe('Functional: R.filter', () => {
   it('passes value matching predicate', () => {
     const result = pipe(
-      ok(10) as Result<number, string>,
-      R.filter((x) => x > 5, 'TOO_SMALL')
+      ok(10) as Result<number, { type: string }>,
+      R.filter((x) => x > 5, { type: 'TOO_SMALL' })
     );
 
     expect(result.ok).toBe(true);
@@ -368,13 +372,13 @@ describe('Functional: R.filter', () => {
 
   it('returns error when predicate fails', () => {
     const result = pipe(
-      ok(3) as Result<number, string>,
-      R.filter((x) => x > 5, 'TOO_SMALL')
+      ok(3) as Result<number, { type: string }>,
+      R.filter((x) => x > 5, { type: 'TOO_SMALL' })
     );
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('TOO_SMALL');
+      expect(result.error).toEqual({ type: 'TOO_SMALL' });
     }
   });
 });
@@ -390,11 +394,11 @@ describe('Functional: all', () => {
   });
 
   it('returns first error', () => {
-    const result = all([ok(1), err('ERROR'), ok(3)] as const);
+    const result = all([ok(1), err({ type: 'ERROR' }), ok(3)] as const);
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('ERROR');
+      expect(result.error).toEqual({ type: 'ERROR' });
     }
   });
 });
@@ -418,7 +422,7 @@ describe('Functional: allAsync', () => {
   it('returns first async error', async () => {
     const results = [
       Promise.resolve(ok(1)),
-      Promise.resolve(err('ERROR') as Result<number, string>),
+      Promise.resolve(err({ type: 'ERROR' }) as Result<number, { type: string }>),
       Promise.resolve(ok(3)),
     ];
 
@@ -432,21 +436,21 @@ describe('Functional: allSettled', () => {
   it('collects all errors', () => {
     const result = allSettled([
       ok(1),
-      err('ERROR1'),
+      err({ type: 'ERROR1' }),
       ok(3),
-      err('ERROR2'),
-    ] as Result<number, string>[]);
+      err({ type: 'ERROR2' }),
+    ] as Result<number, { type: string }>[]);
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error.length).toBe(2);
-      expect(result.error[0]).toEqual({ index: 1, error: 'ERROR1' });
-      expect(result.error[1]).toEqual({ index: 3, error: 'ERROR2' });
+      expect(result.error.errors.length).toBe(2);
+      expect(result.error.errors[0]).toEqual({ index: 1, error: { type: 'ERROR1' } });
+      expect(result.error.errors[1]).toEqual({ index: 3, error: { type: 'ERROR2' } });
     }
   });
 
   it('returns all values on success', () => {
-    const result = allSettled([ok(1), ok(2), ok(3)] as Result<number, string>[]);
+    const result = allSettled([ok(1), ok(2), ok(3)] as Result<number, { type: string }>[]);
 
     expect(result.ok).toBe(true);
     if (result.ok) {
@@ -458,7 +462,7 @@ describe('Functional: allSettled', () => {
 describe('Functional: any', () => {
   it('returns first success', async () => {
     const results = [
-      Promise.resolve(err('ERROR1') as Result<number, string>),
+      Promise.resolve(err({ type: 'ERROR1' }) as Result<number, { type: string }>),
       Promise.resolve(ok(2)),
       Promise.resolve(ok(3)),
     ];
@@ -473,15 +477,15 @@ describe('Functional: any', () => {
 
   it('collects all errors if none succeed', async () => {
     const results = [
-      Promise.resolve(err('ERROR1') as Result<number, string>),
-      Promise.resolve(err('ERROR2') as Result<number, string>),
+      Promise.resolve(err({ type: 'ERROR1' }) as Result<number, { type: string }>),
+      Promise.resolve(err({ type: 'ERROR2' }) as Result<number, { type: string }>),
     ];
 
     const result = await any(results);
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toEqual(['ERROR1', 'ERROR2']);
+      expect(result.error.errors).toEqual([{ type: 'ERROR1' }, { type: 'ERROR2' }]);
     }
   });
 });
@@ -489,7 +493,7 @@ describe('Functional: any', () => {
 describe('Functional: traverse', () => {
   it('maps and combines results', async () => {
     const ids = ['1', '2', '3'];
-    const fetchUser = (id: string): AsyncResult<{ id: string }, 'NOT_FOUND'> =>
+    const fetchUser = (id: string): AsyncResult<{ id: string }, { type: 'NOT_FOUND' }> =>
       Promise.resolve(ok({ id }));
 
     const result = await traverse(ids, fetchUser);
@@ -503,9 +507,9 @@ describe('Functional: traverse', () => {
 
   it('returns first error', async () => {
     const ids = ['1', 'bad', '3'];
-    const fetchUser = (id: string): AsyncResult<{ id: string }, 'NOT_FOUND'> =>
+    const fetchUser = (id: string): AsyncResult<{ id: string }, { type: 'NOT_FOUND' }> =>
       id === 'bad'
-        ? Promise.resolve(err('NOT_FOUND'))
+        ? Promise.resolve(err({ type: 'NOT_FOUND' }))
         : Promise.resolve(ok({ id }));
 
     const result = await traverse(ids, fetchUser);
@@ -517,16 +521,19 @@ describe('Functional: traverse', () => {
 describe('Functional: complex pipeline', () => {
   it('composes validation pipeline', () => {
     type User = { email: string; password: string; age: number };
-    type ValidationError = 'INVALID_EMAIL' | 'WEAK_PASSWORD' | 'TOO_YOUNG';
+    type ValidationError =
+      | { type: 'INVALID_EMAIL' }
+      | { type: 'WEAK_PASSWORD' }
+      | { type: 'TOO_YOUNG' };
 
     const validateEmail = (user: User): Result<User, ValidationError> =>
-      user.email.includes('@') ? ok(user) : err('INVALID_EMAIL');
+      user.email.includes('@') ? ok(user) : err({ type: 'INVALID_EMAIL' });
 
     const validatePassword = (user: User): Result<User, ValidationError> =>
-      user.password.length >= 8 ? ok(user) : err('WEAK_PASSWORD');
+      user.password.length >= 8 ? ok(user) : err({ type: 'WEAK_PASSWORD' });
 
     const validateAge = (user: User): Result<User, ValidationError> =>
-      user.age >= 18 ? ok(user) : err('TOO_YOUNG');
+      user.age >= 18 ? ok(user) : err({ type: 'TOO_YOUNG' });
 
     const validateUser = flow(
       validateEmail,
@@ -550,7 +557,7 @@ describe('Functional: complex pipeline', () => {
 
     expect(invalidEmail.ok).toBe(false);
     if (!invalidEmail.ok) {
-      expect(invalidEmail.error).toBe('INVALID_EMAIL');
+      expect(invalidEmail.error).toEqual({ type: 'INVALID_EMAIL' });
     }
   });
 });

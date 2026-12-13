@@ -400,13 +400,21 @@ import {
   type AsyncResult,
 } from 'awaitly';
 
-// Type-safe error types
+// Tagged errors (awaitly 7+): err() takes { type: '...' }, not bare strings or plain Error
+type ValidationError = { type: 'VALIDATION_ERROR'; message: string };
+type IdempotencyConflict = { type: 'IDEMPOTENCY_CONFLICT' };
+type ProviderSoftFail = { type: 'PROVIDER_SOFT_FAIL'; message: string };
+type ProviderHardFail = { type: 'PROVIDER_HARD_FAIL'; message: string };
+type PersistError = { type: 'PERSIST_ERROR'; message: string };
+type DbError = { type: 'DB_ERROR'; message: string };
+
 type PaymentError =
   | ValidationError
   | IdempotencyConflict
-  | ProviderUnavailable
+  | ProviderSoftFail
   | ProviderHardFail
-  | PersistError;
+  | PersistError
+  | DbError;
 
 // Dependencies with typed Results
 const paymentDeps = {
@@ -414,24 +422,31 @@ const paymentDeps = {
     const parsed = CreatePayment.safeParse(raw);
     return parsed.success
       ? Promise.resolve(ok(parsed.data))
-      : Promise.resolve(err(new ValidationError(parsed.error.message)));
+      : Promise.resolve(
+          err({ type: 'VALIDATION_ERROR', message: parsed.error.message })
+        );
   },
 
   findExisting: (
     db: Db,
     idemKey: string
-  ): AsyncResult<{ id: string } | null, Error> =>
+  ): AsyncResult<{ id: string } | null, DbError> =>
     db
       .findPaymentByKey(idemKey)
       .then((r) => ok(r ?? null))
-      .catch((e) => err(e instanceof Error ? e : new Error(String(e)))),
+      .catch((e) =>
+        err({
+          type: 'DB_ERROR',
+          message: e instanceof Error ? e.message : String(e),
+        })
+      ),
 
   acquireLock: (
     db: Db,
     idemKey: string
   ): AsyncResult<boolean, IdempotencyConflict> =>
     db.acquireLock(idemKey).then((locked) =>
-      locked ? ok(true) : err(new IdempotencyConflict('Concurrent request'))
+      locked ? ok(true) : err({ type: 'IDEMPOTENCY_CONFLICT' })
     ),
 
   callProvider: (
@@ -448,12 +463,18 @@ const paymentDeps = {
       .catch((e: any) => {
         const status = e?.status;
         if (status === 429 || status >= 500) {
-          return err(new ProviderSoftFail(`Provider ${status}`));
+          return err({
+            type: 'PROVIDER_SOFT_FAIL',
+            message: `Provider ${status}`,
+          });
         }
         if (status >= 400) {
-          return err(new ProviderHardFail(`Provider ${status}`));
+          return err({
+            type: 'PROVIDER_HARD_FAIL',
+            message: `Provider ${status}`,
+          });
         }
-        return err(new ProviderSoftFail(String(e)));
+        return err({ type: 'PROVIDER_SOFT_FAIL', message: String(e) });
       }),
 
   persistSuccess: (
@@ -480,13 +501,18 @@ const paymentDeps = {
         return resp.id;
       })
       .then((id) => ok(id))
-      .catch((e) => err(new PersistError(String(e)))),
+      .catch((e) =>
+        err({
+          type: 'PERSIST_ERROR',
+          message: e instanceof Error ? e.message : String(e),
+        })
+      ),
 
   persistFailure: (
     db: Db,
     actorEmail: string,
     input: CreatePayment,
-    error: Error
+    error: { type: string; message?: string } | Error
   ): AsyncResult<void, PersistError> =>
     db
       .transaction(async (tx) => {
@@ -505,7 +531,12 @@ const paymentDeps = {
         });
       })
       .then(() => ok(undefined))
-      .catch((e) => err(new PersistError(String(e)))),
+      .catch((e) =>
+        err({
+          type: 'PERSIST_ERROR',
+          message: e instanceof Error ? e.message : String(e),
+        })
+      ),
 };
 
 export async function createPaymentAwaitly(
@@ -552,7 +583,7 @@ export async function createPaymentAwaitly(
         initialDelay: 200,
         maxDelay: 3000,
         jitter: true,
-        shouldRetry: (error) => error instanceof ProviderSoftFail,
+        shouldRetry: (error) => error.type === 'PROVIDER_SOFT_FAIL',
         timeout: { ms: 5000 },
         key: `provider:${input.idemKey}`,
       }
@@ -587,8 +618,8 @@ export async function handleCreatePayment(
     return { status: 500 };
   }
 
-  if (result.error instanceof ProviderSoftFail) return { status: 503 };
-  if (result.error instanceof IdempotencyConflict) return { status: 409 };
+  if (result.error.type === 'PROVIDER_SOFT_FAIL') return { status: 503 };
+  if (result.error.type === 'IDEMPOTENCY_CONFLICT') return { status: 409 };
   return { status: 400 };
 }
 ```
@@ -1394,15 +1425,11 @@ export const createPaymentEffect = (raw: unknown, actorEmail: string) =>
 
     // Call provider with error recovery
     const response = yield* callProvider(lockedInput).pipe(
-      Effect.catch((error) => {
-        if (
-          error instanceof TimeoutError ||
-          error instanceof ProviderSoftFail
-        ) {
-          return persistFailure(lockedInput, error, actorEmail);
-        }
-        return Effect.fail(error);
-      })
+      Effect.catchIf(
+        (error): error is TimeoutError | ProviderSoftFail =>
+          error instanceof TimeoutError || error instanceof ProviderSoftFail,
+        (error) => persistFailure(lockedInput, error, actorEmail)
+      )
     );
 
     // Persist success
@@ -1435,7 +1462,7 @@ export const runPayment = async (
 
 **Fits this constraint:** timeouts, retries, and logging are values on the program. Layers swap Db and Provider in tests. One `Schedule` applies everywhere you pipe it.
 
-**Costs:** Effect is a runtime. The payoff grows as more of the call graph lives inside it. This repo pins `effect@4.0.0-rc.112`. The beta-to-rc jump renamed `catchAll`, dropped `timeoutFail`, and moved retry options onto `Effect.retry`. `Effect.succeed` alone is 27.9 KB gzipped.
+**Costs:** Effect is a runtime. The payoff grows as more of the call graph lives inside it. This repo pins `effect@4.1.5`. `Effect.succeed` alone is 27.9 KB gzipped.
 
 ## The Mental Models Explained
 

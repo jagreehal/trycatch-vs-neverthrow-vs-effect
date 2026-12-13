@@ -35,13 +35,13 @@ export type ProviderResponse = {
   status: 'PENDING' | 'CONFIRMED' | 'FAILED';
 };
 
-// Error types as string literals for automatic union inference
+// Tagged error types for automatic union inference
 // (workflow infers these from AsyncResult return types)
-type ValidationError = 'VALIDATION_ERROR';
-type IdempotencyConflict = 'IDEMPOTENCY_CONFLICT';
-type ProviderUnavailable = 'PROVIDER_UNAVAILABLE';
-type ProviderHardFail = 'PROVIDER_HARD_FAIL';
-type PersistError = 'PERSIST_ERROR';
+type ValidationError = { type: 'VALIDATION_ERROR' };
+type IdempotencyConflict = { type: 'IDEMPOTENCY_CONFLICT' };
+type ProviderUnavailable = { type: 'PROVIDER_UNAVAILABLE' };
+type ProviderHardFail = { type: 'PROVIDER_HARD_FAIL' };
+type PersistError = { type: 'PERSIST_ERROR' };
 
 export interface Db {
   findPaymentByKey(idemKey: string): PromiseLike<{ id: string } | undefined>;
@@ -92,13 +92,13 @@ type CreatePayment = z.infer<typeof CreatePaymentSchema>;
 
 /**
  * Validate input using Zod schema
- * @returns AsyncResult<CreatePayment, 'VALIDATION_ERROR'>
+ * @returns AsyncResult<CreatePayment, { type: 'VALIDATION_ERROR' }>
  */
 const validateInput = (raw: unknown): AsyncResult<CreatePayment, ValidationError> =>
   Promise.resolve(
     CreatePaymentSchema.safeParse(raw).success
       ? ok(CreatePaymentSchema.parse(raw))
-      : err('VALIDATION_ERROR')
+      : err({ type: 'VALIDATION_ERROR' })
   );
 
 /**
@@ -113,19 +113,19 @@ const findExisting = (
 
 /**
  * Acquire lock for idempotent processing
- * @returns AsyncResult<void, 'IDEMPOTENCY_CONFLICT'>
+ * @returns AsyncResult<void, { type: 'IDEMPOTENCY_CONFLICT' }>
  */
 const acquireLock = (
   db: Db,
   idemKey: string
 ): AsyncResult<void, IdempotencyConflict> =>
   Promise.resolve(db.acquireLock(idemKey)).then((locked) =>
-    locked ? ok(undefined) : err('IDEMPOTENCY_CONFLICT')
+    locked ? ok(undefined) : err({ type: 'IDEMPOTENCY_CONFLICT' })
   );
 
 /**
  * Call payment provider with retry and timeout
- * @returns AsyncResult<ProviderResponse, 'PROVIDER_HARD_FAIL' | 'PROVIDER_UNAVAILABLE'>
+ * @returns AsyncResult<ProviderResponse, { type: 'PROVIDER_HARD_FAIL' } | { type: 'PROVIDER_UNAVAILABLE' }>
  */
 const callProvider = async (
   provider: Provider,
@@ -170,7 +170,7 @@ const callProvider = async (
       if (typeof status === 'number') {
         // 4xx errors are not retriable
         if (status >= 400 && status < 500) {
-          return err('PROVIDER_HARD_FAIL');
+          return err({ type: 'PROVIDER_HARD_FAIL' });
         }
       }
 
@@ -183,12 +183,12 @@ const callProvider = async (
   }
 
   // All retries exhausted
-  return err('PROVIDER_UNAVAILABLE');
+  return err({ type: 'PROVIDER_UNAVAILABLE' });
 };
 
 /**
  * Persist successful payment
- * @returns AsyncResult<{ paymentId: string }, 'PERSIST_ERROR'>
+ * @returns AsyncResult<{ paymentId: string }, { type: 'PERSIST_ERROR' }>
  */
 const persistSuccess = async (
   db: Db,
@@ -214,7 +214,7 @@ const persistSuccess = async (
     });
     return ok({ paymentId: response.id });
   } catch {
-    return err('PERSIST_ERROR');
+    return err({ type: 'PERSIST_ERROR' });
   }
 };
 
@@ -324,7 +324,7 @@ export function createPaymentWorkflow(
       () => deps.callProvider(provider, input),
       {
         onError: (providerError) => {
-          persistFailure(db, input, providerError, actorEmail).catch(() => {
+          persistFailure(db, input, providerError.type, actorEmail).catch(() => {
             // Swallow errors in failure persistence
           });
           return providerError;
@@ -408,7 +408,7 @@ describe('workflow', () => {
     );
 
     expect(result.ok).toBe(false);
-    expect(!result.ok && result.error).toBe('VALIDATION_ERROR');
+    expect(!result.ok && result.error).toEqual({ type: 'VALIDATION_ERROR' });
   });
 
   it('conflicts when lock not acquired', async () => {
@@ -428,7 +428,7 @@ describe('workflow', () => {
     );
 
     expect(result.ok).toBe(false);
-    expect(!result.ok && result.error).toBe('IDEMPOTENCY_CONFLICT');
+    expect(!result.ok && result.error).toEqual({ type: 'IDEMPOTENCY_CONFLICT' });
   });
 
   it('maps provider 4xx to PROVIDER_HARD_FAIL (no retry)', async () => {
@@ -454,7 +454,7 @@ describe('workflow', () => {
     );
 
     expect(result.ok).toBe(false);
-    expect(!result.ok && result.error).toBe('PROVIDER_HARD_FAIL');
+    expect(!result.ok && result.error).toEqual({ type: 'PROVIDER_HARD_FAIL' });
   });
 
   it('retries provider 5xx then fails as PROVIDER_UNAVAILABLE', async () => {
@@ -480,7 +480,7 @@ describe('workflow', () => {
     );
 
     expect(result.ok).toBe(false);
-    expect(!result.ok && result.error).toBe('PROVIDER_UNAVAILABLE');
+    expect(!result.ok && result.error).toEqual({ type: 'PROVIDER_UNAVAILABLE' });
   });
 
   it('idempotency fast path returns existing and skips provider', async () => {
@@ -615,10 +615,10 @@ describe('workflow: functional utilities (pipe/flow)', () => {
   });
 
   it('handles errors in pipeline', async () => {
-    const validate = (x: number): AsyncResult<number, 'INVALID'> =>
-      x > 0 ? Promise.resolve(ok(x)) : Promise.resolve(err('INVALID'));
+    const validate = (x: number): AsyncResult<number, { type: 'INVALID' }> =>
+      x > 0 ? Promise.resolve(ok(x)) : Promise.resolve(err({ type: 'INVALID' }));
 
-    const process = (x: number): AsyncResult<number, 'PROCESS_ERROR'> =>
+    const process = (x: number): AsyncResult<number, { type: 'PROCESS_ERROR' }> =>
       Promise.resolve(ok(x * 2));
 
     const workflow = createWorkflow('workflow', { validate, process });
@@ -630,7 +630,7 @@ describe('workflow: functional utilities (pipe/flow)', () => {
 
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.error).toBe('INVALID');
+      expect(result.error).toEqual({ type: 'INVALID' });
     }
   });
 });
@@ -640,7 +640,7 @@ describe('workflow: additional features', () => {
     const events: string[] = [];
 
     const deps = {
-      fetchData: (): AsyncResult<string, 'FETCH_ERROR'> =>
+      fetchData: (): AsyncResult<string, { type: 'FETCH_ERROR' }> =>
         Promise.resolve(ok('data')),
     };
 
@@ -684,18 +684,18 @@ describe('workflow: additional features', () => {
   it('demonstrates automatic error union inference', async () => {
     // These deps have different error types
     const deps = {
-      validateUser: (id: string): AsyncResult<{ id: string }, 'USER_NOT_FOUND'> =>
-        id === '1' ? Promise.resolve(ok({ id })) : Promise.resolve(err('USER_NOT_FOUND')),
+      validateUser: (id: string): AsyncResult<{ id: string }, { type: 'USER_NOT_FOUND' }> =>
+        id === '1' ? Promise.resolve(ok({ id })) : Promise.resolve(err({ type: 'USER_NOT_FOUND' })),
 
-      checkPermission: (userId: string): AsyncResult<void, 'PERMISSION_DENIED'> =>
-        userId === '1' ? Promise.resolve(ok(undefined)) : Promise.resolve(err('PERMISSION_DENIED')),
+      checkPermission: (userId: string): AsyncResult<void, { type: 'PERMISSION_DENIED' }> =>
+        userId === '1' ? Promise.resolve(ok(undefined)) : Promise.resolve(err({ type: 'PERMISSION_DENIED' })),
 
-      saveData: (_data: string): AsyncResult<void, 'SAVE_ERROR'> =>
+      saveData: (_data: string): AsyncResult<void, { type: 'SAVE_ERROR' }> =>
         Promise.resolve(ok(undefined)),
     };
 
     // TypeScript automatically infers error union:
-    // 'USER_NOT_FOUND' | 'PERMISSION_DENIED' | 'SAVE_ERROR' | UnexpectedError
+    // { type: 'USER_NOT_FOUND' } | { type: 'PERMISSION_DENIED' } | { type: 'SAVE_ERROR' } | UnexpectedError
     const workflow = createWorkflow('workflow', deps);
 
     const result = await workflow.run(async ({ step, deps: d }) => {
@@ -716,7 +716,7 @@ describe('workflow: additional features', () => {
     expect(errorResult.ok).toBe(false);
     if (!errorResult.ok) {
       // TypeScript knows this is one of the declared error types
-      expect(errorResult.error).toBe('USER_NOT_FOUND');
+      expect(errorResult.error).toEqual({ type: 'USER_NOT_FOUND' });
     }
   });
 });

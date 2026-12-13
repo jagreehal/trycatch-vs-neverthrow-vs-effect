@@ -2,6 +2,111 @@
 
 A payment charge can fail in more than one way. The database can drop mid-transaction. The provider can time out. A caller can send `{amount: "banana"}`. This repo implements the same payment workflow four ways so you can compare how each style puts those failures on the page.
 
+## Why put errors in the return type
+
+Take a charge function written with `throw`:
+
+```typescript
+async function chargeCard(amount: number): Promise<Receipt>
+```
+
+The signature promises a `Receipt`. A declined card and a provider timeout appear nowhere in it. You learn about them from the source, the docs, or a production log. Inside `catch (e)`, TypeScript types `e` as `unknown`, so the compiler can't list the failures you skipped.
+
+Return the failure as a value instead:
+
+```typescript
+async function chargeCard(
+  amount: number,
+): AsyncResult<Receipt, CardDeclined | ProviderTimeout>
+```
+
+The caller now holds a value it must open before it reaches the receipt:
+
+```typescript
+const result = await chargeCard(500);
+if (!result.ok) {
+  switch (result.error.type) {
+    case 'CARD_DECLINED':
+      return 'Your card was declined';
+    case 'PROVIDER_TIMEOUT':
+      return 'Try again in a minute';
+    default: {
+      const unhandled: never = result.error;
+      return unhandled;
+    }
+  }
+}
+return `Receipt ${result.value.id}`;
+```
+
+TypeScript blocks `result.value` until you check `result.ok`. Add `FraudHold` to the error union next month, and the `never` line stops compiling until you handle it. With `throw`, the same change compiles and ships. [why-results.test.ts](./src/why-results.test.ts) holds both versions and proves the compile error.
+
+```mermaid
+flowchart TB
+    subgraph thrown [With throw]
+        direction TB
+        T1["chargeCard returns Promise of Receipt"] --> T2{Did it throw?}
+        T2 -->|No| T3[Receipt]
+        T2 -->|Yes| T4["catch: e is unknown"]
+        T4 --> T5[Guess with instanceof, or crash]
+    end
+
+    subgraph returned [With a Result]
+        direction TB
+        R1["chargeCard returns Result of Receipt, CardDeclined or ProviderTimeout"] --> R2{result.ok?}
+        R2 -->|true| R3[result.value]
+        R2 -->|false| R4["switch on result.error.type"]
+        R4 --> R5[Compiler checks every case]
+    end
+
+    classDef bad fill:#fecaca,stroke:#b91c1c,color:#111
+    classDef good fill:#bbf7d0,stroke:#15803d,color:#111
+    class T5 bad
+    class R5 good
+```
+
+Results hold the failures you expect: a declined card, a timeout, a lock another request holds. Bugs, such as reading a property of `undefined`, still throw, and a `catch` at the HTTP boundary turns them into a 500. The Result libraries below keep that split and differ in where a bug lands. Awaitly's `run()` wraps it as `UnexpectedError`, and Effect records it as a defect.
+
+## One function, four signatures
+
+```typescript
+function divideThrow(a: number, b: number): number {
+  if (b === 0) throw new Error('Division by zero');
+  return a / b;
+}
+```
+
+```typescript
+import { Result as NtResult, ok as ntOk, err as ntErr } from 'neverthrow';
+
+function divideNeverthrow(a: number, b: number): NtResult<number, Error> {
+  return b === 0 ? ntErr(new Error('Division by zero')) : ntOk(a / b);
+}
+```
+
+```typescript
+import { Effect } from 'effect';
+
+const divideEffect = (a: number, b: number) =>
+  b === 0 ? Effect.fail(new Error('Division by zero')) : Effect.succeed(a / b);
+```
+
+```typescript
+import { ok, err, type Result } from 'awaitly';
+
+function divideAwaitly(
+  a: number,
+  b: number
+): Result<number, { type: 'DIVISION_BY_ZERO' }> {
+  return b === 0 ? err({ type: 'DIVISION_BY_ZERO' }) : ok(a / b);
+}
+```
+
+- try/catch: `number`. Failure is a throw.
+- neverthrow: `Result<number, Error>`.
+- Effect: `Effect<number, Error, never>`. A computation that can fail. Effect calls the middle slot, `E`, the error channel.
+- Awaitly: `Result<number, { type: 'DIVISION_BY_ZERO' }>`. Same Result shape as neverthrow; errors are tagged.
+
 ## The payment workflow
 
 You cannot lose a penny or charge anyone twice. Classify the failures before you pick a library:
@@ -38,8 +143,18 @@ graph TD
 
     G -->|Success| J[Return Payment ID]
     G -->|Failed| X5[Infrastructure: PersistError]
-```
 
+    classDef domain fill:#fde68a,stroke:#b45309,color:#111
+    classDef concurrency fill:#c7d2fe,stroke:#4338ca,color:#111
+    classDef dependency fill:#fecaca,stroke:#b91c1c,color:#111
+    classDef infra fill:#e5e7eb,stroke:#374151,color:#111
+    classDef done fill:#bbf7d0,stroke:#15803d,color:#111
+    class X1 domain
+    class X2 concurrency
+    class X3,X4 dependency
+    class X5 infra
+    class D,J done
+```
 
 
 All four implementations live in this repo. A shared test suite runs them.
@@ -47,11 +162,11 @@ All four implementations live in this repo. A shared test suite runs them.
 ## At a glance
 
 
-| Approach       | Visible                  | Honest signature          | Cost                                                                                      |
+| Approach       | Where failures show      | Errors in the signature   | Cost                                                                                      |
 | -------------- | ------------------------ | ------------------------- | ----------------------------------------------------------------------------------------- |
-| **try/catch**  | Hidden in `catch`        | `Promise<T>` omits errors | Built into the language                                                                   |
-| **neverthrow** | `Err` in the chain       | `Result<T, E>`            | 1.94 KB gzipped for `ok`/`err`; you write retries                                         |
-| **Effect**     | Error channel            | `Effect<A, E, R>`         | A runtime. `Effect.succeed` alone is 27.9 KB gzipped. v4 is an RC.                        |
+| **try/catch**  | Hidden in `catch`        | No: `Promise<T>`          | Built into the language                                                                   |
+| **neverthrow** | `Err` in the chain       | `Result<T, E>`            | 1.94 KB gzipped for `ok`/`err`; you write retries; no release since Feb 2025              |
+| **Effect**     | Error channel            | `Effect<A, E, R>`         | A runtime. `Effect.succeed` alone is 27.9 KB gzipped.                                     |
 | **Awaitly**    | `ok: false` on the value | `Result<T, E>`            | 1.31 KB gzipped for `awaitly/result`. Full `awaitly` (run, workflows) is 18.1 KB gzipped. |
 
 
@@ -59,79 +174,38 @@ try/catch is fastest to type. neverthrow and Awaitly both put `ok`/`err` Results
 
 ## Four styles
 
-```mermaid
-graph LR
-    subgraph trycatch [try/catch]
-        A1[Happy path]
-        A2[throw]
-        A3[catch]
-        A1 --> A2
-        A2 --> A3
-    end
-
-    subgraph neverthrow [neverthrow]
-        B1[Ok track]
-        B2[andThen]
-        B3[Err track]
-        B1 --> B2
-        B2 --> B3
-    end
-
-    subgraph effect [Effect]
-        C1[Describe]
-        C2[Layer]
-        C3[Run]
-        C1 --> C2
-        C2 --> C3
-    end
-
-    subgraph awaitly [Awaitly]
-        D1["ok / err"]
-        D2[await]
-        D3[Inspect result]
-        D1 --> D2
-        D2 --> D3
-    end
-```
-
-
-
-
 
 ### try/catch
 
 Write the success path. If something throws, the runtime walks the stack until a `catch` runs.
 
 ```typescript
-async function makePayment(data: unknown) {
-  try {
-    const payment = validatePayment(data);
-    const result = await chargeCustomer(payment);
-    await saveToDatabase(result);
-    return { success: true };
-  } catch (error) {
-    throw error;
-  }
+async function makePayment(data: unknown): Promise<{ paymentId: string }> {
+  const payment = validatePayment(data); // throws ValidationError
+  const charge = await chargeCustomer(payment); // throws ProviderUnavailable
+  await saveToDatabase(charge); // throws PersistError
+  return { paymentId: charge.id };
 }
 ```
 
-HTTP handlers, event listeners, and other process boundaries still use this. Map the unknown value to a typed error there, then return a status code:
+The caller sorts out the failures at the HTTP boundary:
 
 ```typescript
 app.post('/pay', async (req, res) => {
   try {
-    const result = await makePayment(req.body);
-    res.json(result);
+    res.json(await makePayment(req.body));
   } catch (e) {
-    const err = AppError.fromUnknown(e);
-    res.status(err.httpStatus).json({ error: err.message });
+    // e is unknown, so TypeScript can't say which failure this is
+    if (e instanceof ValidationError) return res.status(400).json({ error: e.message });
+    if (e instanceof ProviderUnavailable) return res.status(503).json({ error: e.message });
+    res.status(500).json({ error: 'Internal error' });
   }
 });
 ```
 
 **Use when** the operation is small, you are prototyping, or you sit at a system boundary.
 
-**Costs:** `Promise<{ paymentId: string }>` hides the five error types. TypeScript will not tell you a handler is missing. Each caller wraps the call in another `try/catch`.
+**Costs:** `Promise<{ paymentId: string }>` names none of the five failures. The handler above forgot `IdempotencyConflict`, and it compiles. A client that retries and races the lock gets a 500.
 
 ```mermaid
 flowchart TD
@@ -159,9 +233,7 @@ flowchart TD
 ```
 
 
-
 ---
-
 
 
 ### neverthrow
@@ -205,37 +277,30 @@ This repo's `checkoutNeverthrow` sits three levels deep for six steps because ea
 
 **Costs:** long flows nest, or you adopt `safeTry`. Retries, timeouts, and resume are yours to write. Gzip for `ok`/`err` is 1.94 KB; Awaitly's Result-only entry (`awaitly/result`) is 1.31 KB.
 
+**Maintenance (checked 28 November 2026):** the last release is v8.2.0, published 21 February 2025, and the last push to the repository was 14 February 2026. The repository isn't archived, and it has 95 open issues and pull requests. Check the [repository](https://github.com/supermacro/neverthrow) before you adopt it in a new project.
+
 ```mermaid
 flowchart LR
-    subgraph railway [Two tracks]
-        S1[Ok]
-        S2[Step 2]
-        S3[Step 3]
-        S4[Success]
-        E1[Err]
-        E2[Err]
-        E3[Err]
-        SW1{andThen}
-        SW2{andThen}
-        SW3{andThen}
+    V[parse] -->|Ok| C[checkExisting]
+    C -->|Ok| L[acquireLock]
+    L -->|Ok| P[callProvider]
+    P -->|Ok| S[persistSuccess]
+    S -->|Ok| Done([Ok: payment ID])
+    V -->|Err| E([Err skips the remaining steps])
+    C -->|Err| E
+    L -->|Err| E
+    P -->|Err| E
+    S -->|Err| E
+    E --> H[orElse handles it]
 
-        S1 --> SW1
-        SW1 -->|Ok| S2
-        SW1 -->|Err| E1
-        S2 --> SW2
-        SW2 -->|Ok| S3
-        SW2 -->|Err| E2
-        S3 --> SW3
-        SW3 -->|Ok| S4
-        SW3 -->|Err| E3
-        E1 --> E2 --> E3
-    end
+    classDef ok fill:#bbf7d0,stroke:#15803d,color:#111
+    classDef err fill:#fecaca,stroke:#b91c1c,color:#111
+    class Done ok
+    class E err
 ```
 
 
-
 ---
-
 
 
 ### Effect
@@ -257,7 +322,7 @@ const makePayment = (data: unknown) =>
   );
 ```
 
-`validatePayment`, `chargeCustomer`, and `saveToDatabase` return `Effect` values, not promises.
+`validatePayment`, `chargeCustomer`, and `saveToDatabase` return `Effect` values. Nothing runs until you hand the program to the runtime.
 
 A retry policy is data:
 
@@ -277,36 +342,23 @@ Tests swap `Layer` implementations. The program stays the same.
 
 **Use when** you want one policy style across the app, swappable services, or fibers and structured concurrency.
 
-**Costs:** Effect is a runtime. The payoff grows as more of the call graph lives inside it; sprinkling it in one module fights the model. This repo typechecks against `effect@4.0.0-rc.112`. The beta-to-rc jump renamed `catchAll` to `catch`, dropped `timeoutFail`, and moved retry options onto `Effect.retry`. Pin the version. `Effect.succeed` alone is 27.9 KB gzipped.
+**Costs:** Effect is a runtime. You get more from it as more of the call graph moves inside it, and one Effect module in a Promise codebase pays the learning cost for little return. This repo pins `effect@4.2.1`; pin yours too. `Effect.succeed` alone is 27.9 KB gzipped.
 
 ```mermaid
-flowchart TD
-    subgraph describe [Describe]
-        B1[Payment workflow]
-        B2[Timeout 2000ms]
-        B3[Retry 3x]
-        B4[Db and Provider]
-    end
-
-    subgraph configure [Layer]
-        L1[Live Db]
-        L2[Test Provider]
-    end
-
-    subgraph execute [Runtime]
-        R1[Effect.runPromise]
-    end
-
-    B1 --> L1
-    L1 --> R1
+flowchart LR
+    D["Describe: Effect.gen workflow"] --> P["Add policy: timeout, retry"]
+    P --> L{Provide a Layer}
+    L -->|Live| LD[Postgres, payment provider]
+    L -->|Test| LT[In-memory fakes]
+    LD --> R[Effect.runPromiseExit]
+    LT --> R
+    R --> X{{"Exit: success, typed failure, or defect"}}
 ```
-
 
 
 `pnpm analyze:effect` draws the error channel of `createPaymentEffect` from source. See [static-analysis.md](./src/comparison/static-analysis.md).
 
 ---
-
 
 
 ### Awaitly
@@ -332,38 +384,55 @@ const processPayment = async (
 };
 ```
 
-`run(deps, fn)` unwraps those checks. `createWorkflow()` adds named steps, cache keys, and resume. Those APIs are in [ADVANCED.md](./ADVANCED.md) and `[workflow-version.test.ts](./src/workflow-version.test.ts)`.
+```mermaid
+flowchart TD
+    A["await validatePayment"] --> A1{ok?}
+    A1 -->|true| B["await chargeCustomer"]
+    B --> B1{ok?}
+    B1 -->|true| C["await saveToDatabase"]
+    C --> C1{ok?}
+    C1 -->|true| OK(["ok: success"])
+    A1 -->|false| RET(["return the failed Result"])
+    B1 -->|false| RET
+    C1 -->|false| RET
+
+    classDef ok fill:#bbf7d0,stroke:#15803d,color:#111
+    classDef err fill:#fecaca,stroke:#b91c1c,color:#111
+    class OK ok
+    class RET err
+```
+
+`run(deps, fn)` unwraps those checks. `createWorkflow()` adds named steps, cache keys, and resume. Those APIs are in [ADVANCED.md](./ADVANCED.md) and [workflow-version.test.ts](./src/workflow-version.test.ts).
 
 **Use when** you want typed Results in async/await, and add a workflow wrapper later if you need cache keys or resume.
 
-**Costs:** `createWorkflow` and durable resume are a second surface on top of Results. Gzip is 1.31 KB for `awaitly/result` and 18.1 KB for the full `awaitly` package. Retries and timeouts are step options, not a process-wide Schedule graph. Interop with neverthrow needs a wrapper because neverthrow uses `.isOk()` methods.
+**Costs:** `createWorkflow` and durable resume are a second surface on top of Results. Gzip is 1.31 KB for `awaitly/result` and 18.1 KB for the full `awaitly` package. You set retries and timeouts per step, as step options. Interop with neverthrow needs a wrapper because neverthrow uses `.isOk()` methods.
 
 ---
-
 
 
 ## Matching the tool to the job
 
 **try/catch.** Small scripts, prototypes, HTTP handlers, event listeners. You accept hidden errors in core logic.
 
-**neverthrow.** Several failure modes, method chaining, a 1.94 KB Result type. You will write retry and resume yourself, or call `safeTry` when chains nest.
+**neverthrow.** Several failure modes, method chaining, a 1.94 KB Result type. You will write retry and resume yourself, or call `safeTry` when chains nest. It has had no release since February 2025, so check its status before you start a new project on it.
 
 **Effect.** Layers, fibers, one Schedule/Layer policy style, a team that will learn the runtime and track v4 while it ships.
 
-**Awaitly.** The same Result model as neverthrow, kept on async/await. 1.31 KB if you import `awaitly/result`. Workflows, cache keys, and durable resume are extra surface, not the default.
+**Awaitly.** The same Result model as neverthrow, kept on async/await. 1.31 KB if you import `awaitly/result`. Workflows, cache keys, and durable resume come from separate imports you add later.
 
 ```mermaid
 flowchart TD
-    Start([Need typed errors in the signature?]) --> Typed{Typed Results?}
-
-    Typed -->|No| TryCatch[try/catch]
-    Typed -->|Yes| Style{Call style}
-
-    Style -->|Method chaining| Neverthrow[neverthrow]
-    Style -->|Describe then run| Effect[Effect]
-    Style -->|async await Results| Awaitly[Awaitly ok/err]
+    Start([Where does this code run?]) --> Edge{HTTP handler, listener, or script?}
+    Edge -->|Yes| TC[try/catch at the edge]
+    Edge -->|No, domain logic| Sig{Want failures in the signature?}
+    Sig -->|No| TC
+    Sig -->|Yes| Runtime{Want retries, services, and concurrency in one runtime?}
+    Runtime -->|Yes| EF[Effect]
+    Runtime -->|No| Style{How do you write async code?}
+    Style -->|Method chains| NT[neverthrow]
+    Style -->|async/await| AW[Awaitly]
 ```
-
 
 
 After that choice, orchestration is a second question on the library you already picked:
@@ -373,45 +442,6 @@ After that choice, orchestration is a second question on the library you already
 - Awaitly: add `createWorkflow` / `awaitly/durable` if cache keys or resume show up.
 
 Production code mixes these. try/catch at the process boundary, Results in the domain, policies where a timeout or retry is part of the contract.
-
-## Division, four signatures
-
-```typescript
-function divideThrow(a: number, b: number): number {
-  if (b === 0) throw new Error('Division by zero');
-  return a / b;
-}
-```
-
-```typescript
-import { Result as NtResult, ok as ntOk, err as ntErr } from 'neverthrow';
-
-function divideNeverthrow(a: number, b: number): NtResult<number, Error> {
-  return b === 0 ? ntErr(new Error('Division by zero')) : ntOk(a / b);
-}
-```
-
-```typescript
-import { Effect } from 'effect';
-
-const divideEffect = (a: number, b: number) =>
-  b === 0 ? Effect.fail(new Error('Division by zero')) : Effect.succeed(a / b);
-```
-
-```typescript
-import { ok, err, type Result } from 'awaitly';
-
-function divideAwaitly(a: number, b: number): Result<number, Error> {
-  return b === 0 ? err(new Error('Division by zero')) : ok(a / b);
-}
-```
-
-- try/catch: `number`. Failure is a throw.
-- neverthrow: `Result<number, Error>`.
-- Effect: `Effect<number, Error, never>`. A computation that can fail.
-- Awaitly: `Result<number, Error>`. Same Result type as neverthrow.
-
-
 
 ## Static analysis
 
@@ -435,13 +465,13 @@ Output from this repo: [static-analysis.md](./src/comparison/static-analysis.md)
 - [src/](./src/): working examples of all four
 - `pnpm install && pnpm test`
 
-The files under [src/integrations/](./src/integrations/) are Awaitly-only notes (Zod, Prisma, React Query, and a neverthrow migration path). They are not a four-way comparison. neverthrow and Effect have their own docs for those stacks.
+The files under [src/integrations/](./src/integrations/) cover Awaitly with Zod, Prisma, React Query, and a neverthrow migration path. neverthrow and Effect cover those stacks in their own docs.
 
 ## Costs, in one place
 
 - **try/catch:** you will miss a `catch`. The type system will not help.
-- **neverthrow:** you will write retry, timeout, and resume, or live without them.
+- **neverthrow:** you will write retry, timeout, and resume, or live without them, on a library with no release since February 2025.
 - **Effect:** you will learn a runtime and pin a moving v4.
 - **Awaitly:** you will add `createWorkflow` and durable APIs the day cache keys or resume matter, and the bundle grows from 1.31 KB to 18.1 KB gzipped.
 
-Pick the cost you can pay. The tests in `src/` show what that looks like on the same payment flow.
+The tests in `src/` run each style on the same payment flow, so you can weigh these costs against real code.

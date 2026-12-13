@@ -220,12 +220,12 @@ export const createPaymentEffect = (raw: unknown, actorEmail: string) =>
     
     // Call provider with error recovery
     const response = yield* callProvider(lockedInput).pipe(
-      Effect.catch((error) => {
-        if (error instanceof TimeoutError || error instanceof ProviderSoftFail) {
-          return persistFailure(lockedInput, error, actorEmail);
-        }
-        return Effect.fail(error); // Let other errors bubble up
-      })
+      // Other errors bubble up
+      Effect.catchIf(
+        (error): error is TimeoutError | ProviderSoftFail =>
+          error instanceof TimeoutError || error instanceof ProviderSoftFail,
+        (error) => persistFailure(lockedInput, error, actorEmail)
+      )
     );
     
     // Persist success
