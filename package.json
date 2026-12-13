@@ -7,6 +7,7 @@
     "build": "tsc --noEmit",
     "test": "vitest run src --exclude 'src/___temp___/**'",
     "test:watch": "vitest src -w --exclude 'src/___temp___/**'",
+    "build:site": "node scripts/build-site.mts",
     "lint": "oxlint",
     "lint:fix": "oxlint --fix",
     "prepare": "effect-tsgo patch",
@@ -26,12 +27,14 @@
   "author": "Jag Reehal",
   "license": "ISC",
   "devDependencies": {
-    "@effect/tsgo": "0.78.0",
+    "@effect/tsgo": "0.76.2",
     "awaitly-analyze": "0.40.1",
     "effect-analyzer": "4.4.5",
     "eslint-plugin-awaitly": "^4.6.1",
+    "marked": "18.4.1",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
+    "shiki": "4.6.1",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   },

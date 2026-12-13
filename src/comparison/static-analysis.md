@@ -4,8 +4,8 @@ A reviewer needs the failure paths of a payment workflow without running it. Two
 
 | Tool | Package | Reads |
 |------|---------|-------|
-| `awaitly-analyze` | [`awaitly-analyze@0.31.0`](https://www.npmjs.com/package/awaitly-analyze) | `createWorkflow` / `run` workflows |
-| `effect-analyze` | [`effect-analyzer@3.6.0`](https://www.npmjs.com/package/effect-analyzer) | `Effect.gen` programs, services, error channels, project-level lints |
+| `awaitly-analyze` | [`awaitly-analyze@0.40.1`](https://www.npmjs.com/package/awaitly-analyze) | `createWorkflow` / `run` workflows |
+| `effect-analyze` | [`effect-analyzer@4.4.5`](https://www.npmjs.com/package/effect-analyzer) | `Effect.gen` programs, services, error channels, project-level lints |
 
 Both parse with the TypeScript checker rather than running anything, so they work on a branch you have never checked out and on code that does not compile yet.
 
@@ -23,7 +23,7 @@ pnpm analyze:check     # CI gate: fail if a diagram is not deterministic
 
 ## 1. The diagram is generated from the code that runs
 
-Hand-drawn architecture diagrams drift because they are a second artifact. The analyzer derives these from the same source the runtime executes, so a diagram that disagrees with behaviour means the analyzer is wrong, not the documentation.
+Hand-drawn architecture diagrams drift because they are a second artifact. The analyzer derives these from the same source the runtime executes, so the diagram changes when the code does.
 
 `pnpm analyze:awaitly` on the payment workflow in `workflow-version.test.ts`:
 
@@ -245,20 +245,3 @@ Both read source and emit Mermaid, and they answer different questions.
 It has also grown past diagrams. `--diff <base-ref>:<path> <head-ref>:<path>` renders the structural change between two git refs, which is the review question itself; `--coverage-audit` measures adoption across a directory, which suits a migration in progress; `--error-channel`, `--performance`, `--service-health`, and `--coupling` each answer one project-level question and take `--format json`; `--lint-source` carries a deterministic rule set with SARIF output, baselines, and suppression checking; and `--format json-schema --export <Name>` asks Effect itself for a schema's exact JSON Schema rather than deriving one from the AST. `--list-rules` prints the rule registry if you want to see the whole set.
 
 Neither replaces reading the code. Both shorten the part where you work out what the code is before you can review it.
-
-## A bug this exercise found
-
-Pointing the analyzer at real code surfaced two defects in `awaitly-analyze@0.29.0`, both fixed in `0.29.1`.
-
-`run` is overloaded, and the callback moves position between the two forms:
-
-```typescript
-wf.run(async ({ step, deps }) => ...);              // callback first
-wf.run('checkout', async ({ step, deps }) => ...);  // callback second
-```
-
-Invocation discovery took the first argument every time, so the named form handed the analyzer a string literal. Workflows using it reported their dependencies and zero steps. `ecommerce-checkout.test.ts` uses that form, which is why its diagram was a bare `Done((Success))` while the file contained six steps.
-
-The second defect turned the first into a silent pass: `computeDiagrammability` scored a workflow with no nodes as `100/100, deterministic: true`. `--assert-diagrammable` therefore exited 0 on every named-run workflow, and `--doctor` called the empty result diagrammable. A workflow that resolves to no nodes now reports an `empty-diagram` issue with score 0, so the gate fails and says why.
-
-The pairing is the interesting part. A parser gap on its own produces a wrong diagram someone notices. A scorer that rates the wrong diagram perfect removes the signal that would have prompted the look. Worth remembering when you adopt any CI gate: check that it fails on something, or you have bought confidence rather than coverage.
